@@ -2,8 +2,8 @@ name: Daily Gemini Brief & Google Drive Sync
 
 on:
   schedule:
-    # 平日 JST 16:30（UTC 07:30、東証大引け・データ確定後）
-    - cron: '30 7 * * 1-5'
+    # 平日 JST 19:00（UTC 10:00、東証大引け・Yahoo Finance 当日足反映後）
+    - cron: '0 10 * * 1-5'
   workflow_dispatch:
     inputs:
       watch_symbols:
