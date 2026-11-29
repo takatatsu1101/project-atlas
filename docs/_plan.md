@@ -336,13 +336,13 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
 
 GitHub Actions による日次の `gemini_brief_*.md` 生成・Google ドライブ自動同期には一切影響を与えず、推奨銘柄・監視銘柄のエントリー判断と過去推奨銘柄の値動き検証を視覚的に行えるよう、ブリーフへのボリンジャーバンド追記と独立したローカル Web チャートビューアーを整備する（詳細設計: `docs/specifications/chart_viewer.md`）。
 
-- [ ] **PR #1: `gemini_brief_*.md` へのボリンジャーバンド（20日・±1σ/±2σ/±3σ）追記 (`feat/brief-bollinger-bands`)**
+- [x] **PR #1: `gemini_brief_*.md` へのボリンジャーバンド（20日・±1σ/±2σ/±3σ）追記 (`feat/brief-bollinger-bands`)**
     - **目的**: 推奨銘柄および既存監視銘柄のブリーフ出力にボリンジャーバンド（20日・母標準偏差 `ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）を追記し、Markdown 単体およびビューアーの双方でバンド位置を確認できるようにする。
     - **対象スコープ**:
-        - [ ] `src/indicator_calculator/calculator.py` に `_compute_bollinger_bands` / `calculate_bollinger_bands` を実装し、`calculate_indicators()` で `BB20`（20日・`ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）を一括ベクトル算出して `required_cache_keys` に `"BB20"` を追加。
-        - [ ] `src/presentation/gemini_brief.py` にて、`as_of_date` 以前の防御的スライス済み `indicator_sets` から `BB20` を参照して `GeminiStockBriefData` へ格納（`indicator_sets` 未指定時のみ `IndicatorCalculator` へフォールバック）。
-        - [ ] 各銘柄詳細ブロック（推奨銘柄・既存監視銘柄）の `#### 多層サポート・レジスタンス＆MA傾き` 内、`構造節目` の直下にボリンジャーバンド行（中心・±1σ・±2σ・±3σ・現在位置・バンド幅）を出力。
-        - [ ] `IndicatorCalculator` の `BB20` 算出・キャッシュ検証テスト、および `gemini_brief.py` の 20営業日未満・ゼロ分散時の安全な `N/A` ハンドリング・先読みバイアス遮断を検証する単体テストを追加。
+        - [x] `src/indicator_calculator/calculator.py` に `_compute_bollinger_bands` / `calculate_bollinger_bands` を実装し、`calculate_indicators()` で `BB20`（20日・`ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）を一括ベクトル算出して `required_cache_keys` に `"BB20"`（20日以上）を追加。
+        - [x] `src/presentation/gemini_brief.py` にて、`as_of_date` 以前の防御的スライス済み `indicator_sets` から `BB20` を参照して `GeminiStockBriefData` へ格納（`indicator_sets` 未指定・欠損時のみ `IndicatorCalculator` へフォールバック）。
+        - [x] 各銘柄詳細ブロック（推奨銘柄・既存監視銘柄）の `#### 多層サポート・レジスタンス＆MA傾き` 内、`構造節目` の直下にボリンジャーバンド行（中心・±1σ・±2σ・±3σ・現在位置・バンド幅）を出力。
+        - [x] `IndicatorCalculator` の `BB20` 算出・キャッシュ検証テスト、および `gemini_brief.py` の 20営業日未満・ゼロ分散（先行変動後含む）・非有限値時の安全な `N/A` ハンドリング・先読みバイアス遮断を検証する単体テストを追加。
     - **変更予定ファイル**:
         - `src/indicator_calculator/calculator.py`
         - `tests/unit/indicator_calculator/test_calculator.py`
@@ -384,10 +384,11 @@ GitHub Actions による日次の `gemini_brief_*.md` 生成・Google ドライ�
 - [x] フェーズ5 PR #4（Step 4）: Phase B 相対力（RS）・業種モメンタム・地合いレジーム導入
 - [x] フェーズ6 PR #1: 後段AI（Gemini / Skill）連携向け高密度ブリーフ出力・監視銘柄追跡・Googleドライブ同期フォルダ連携
 - [ ] フェーズ6 PR #2（将来拡張）: GitHub Actions 自動定期実行＆Google Drive API 直接アップロード
-- [ ] フェーズ7 PR #1: gemini_brief_*.md へのボリンジャーバンド(20日・±1σ/±2σ/±3σ) 追記
+- [x] フェーズ7 PR #1: gemini_brief_*.md へのボリンジャーバンド(20日・±1σ/±2σ/±3σ) 追記
 - [ ] フェーズ7 PR #2: 独立ローカル Web チャートビューアー（viewer/）構築（FastAPI + TradingView Lightweight Charts）
 
 ## 5. 実行ログ (最新の作業のみ記載)
+- 2026/11/29: フェーズ7 PR #1（`feat/brief-bollinger-bands`）を実施。`IndicatorCalculator`（`src/indicator_calculator/calculator.py`）に `_compute_bollinger_bands` / `calculate_bollinger_bands` を実装し、`calculate_indicators()` へ 20 営業日ボリンジャーバンド（`BB20`・母標準偏差 `ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）の一括ベクトル算出および 20 本以上データ向けの `required_cache_keys` 検証を追加（先行変動後のゼロ分散における浮動小数点丸め誤差を `max == min` 判定で厳密化し、`inf`/オーバーフロー防御を実施）。さらに `src/presentation/gemini_brief.py` にて `as_of_date` 以下へスライス済み `indicator_sets` からの `BB20` 参照（未指定・破損時のみ `IndicatorCalculator` へフォールバック）および推奨銘柄・監視銘柄双方の `構造節目` 直下へのボリンジャーバンド行出力を統合。単体テスト拡充・全テスト（396件+19サブテスト）パスおよび `atlas-reviewer` によるレビュー承認を確認した。
 - 2026/11/29: フェーズ7（`gemini_brief_*.md` へのボリンジャーバンド追記 ＆ 独立ローカル Web チャートビューアー `viewer/` 構築）の要件合意・詳細仕様設計・開発計画および関連資料（`docs/specifications/chart_viewer.md`, `docs/specifications/indicators.md`, `docs/_plan.md`, `docs/requirements/requirements.md`, `docs/README.md`, `docs/design/architecture.md`）を更新（`IndicatorCalculator` への `BB20` 計算一元化・`viewer/` からの片方向・キャッシュ無効再利用による責務分離を反映）。
 - 2026/11/20: フェーズ6 PR #1（`feat/gemini-brief-report`）を実施。`PreScreeningCriteria` へ `max_close` を追加し、`config/screening_gemini.yaml`（東証プライム・20日平均売買代金30億円以上・`max_close: 5000.0`・`formats: ["json", "markdown", "gemini"]`）を新設。`src/presentation/gemini_brief.py` にて先読みバイアスを遮断した多層レジサポ（SMA5/25/75/200 傾き、20/60/250日高安、確定スイング高安、60日価格帯別出来高 POC、直近15営業日 OHLCV、1単元資金、+3%上限目安）、市場環境・33業種モメンタム表、既存監視銘柄同梱、およびローカルコピー配信分離（`LocalCopyBriefDelivery`、未マウント時は警告ログに留めローカル出力保護）を実装し、`src/presentation/presenter.py` と `src/main.py`（`--gemini-brief`, `--brief-copy-dir`, `--watch-symbols`）へ統合。全テスト373件（+4サブテスト）パスを確認。
 - 2026/11/20: フェーズ5完了後のスコア重み・閾値チューニング（`feat/tune-phase5-weights-and-thresholds`）を実施。全通過銘柄の特徴量別分位スプレッド分析（奇数月7日探索＋偶数月7日ホールドアウト）に基づき、`StrategyScoreConfig` へファンダメンタルズ特徴量別の相対重み（`fundamental_weight_f001〜f006`、コード既定は後方互換の均等 `1.0`、欠損時自動再配分・非正/非有限ガード付き）を追加し、`config/screening.yaml` を最適化した（ファンダ重み: `F003=0.50, F002=0.20, F006=0.15, F001/F004/F005=0.05`、押し目/ブレイクのファンダ配分 `0.10→0.22`、`breakout_weight_v001: 0.35→0.22`、`double_bottom_bonus_max: 10.0→6.0`、`MarketContext` 補正上限 `rs: 4.5, sector_momentum: 2.5, relative_valuation: 5.5, total_cap: 10.0`）。全テスト364件（+4サブテスト）パスを確認。

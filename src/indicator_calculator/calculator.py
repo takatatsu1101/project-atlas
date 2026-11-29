@@ -1,6 +1,6 @@
 
 import math
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Sequence
 import pandas as pd
 
 from src.model.data_models import OhlcvModel, IndicatorSetModel
@@ -108,6 +108,90 @@ class IndicatorCalculator:
                 ratios.append(float(vol / avg_vol))
         return ratios
 
+    @staticmethod
+    def _compute_bollinger_bands(
+        close_series: pd.Series, period: int = 20
+    ) -> List[Optional[Dict[str, Optional[float]]]]:
+        """終値 Series からボリンジャーバンド（期間 period・母標準偏差 ddof=0）をベクトル計算する。"""
+        if period <= 0:
+            raise ValueError("period は 1 以上を指定してください")
+        if close_series.empty:
+            return []
+
+        middle_series = close_series.rolling(window=period).mean()
+        std_series = close_series.rolling(window=period).std(ddof=0)
+        max_series = close_series.rolling(window=period).max()
+        min_series = close_series.rolling(window=period).min()
+
+        bands: List[Optional[Dict[str, Optional[float]]]] = []
+        for c, m, s, hi, lo in zip(
+            close_series.tolist(),
+            middle_series.tolist(),
+            std_series.tolist(),
+            max_series.tolist(),
+            min_series.tolist(),
+        ):
+            if not (
+                math.isfinite(c)
+                and math.isfinite(m)
+                and math.isfinite(s)
+                and math.isfinite(hi)
+                and math.isfinite(lo)
+            ):
+                bands.append(None)
+                continue
+
+            c_f = float(c)
+            # スライディング計算の浮動小数点丸め誤差引きずりを防ぐため、窓内全値一致時は真のゼロ分散として扱う
+            if hi == lo:
+                m_f = c_f
+                s_f = 0.0
+            else:
+                m_f = float(m)
+                s_f = max(0.0, float(s))
+
+            upper1 = m_f + s_f
+            lower1 = m_f - s_f
+            upper2 = m_f + 2.0 * s_f
+            lower2 = m_f - 2.0 * s_f
+            upper3 = m_f + 3.0 * s_f
+            lower3 = m_f - 3.0 * s_f
+
+            if not all(
+                math.isfinite(v)
+                for v in (m_f, s_f, upper1, lower1, upper2, lower2, upper3, lower3)
+            ):
+                bands.append(None)
+                continue
+
+            sigma_pos: Optional[float] = None
+            if s_f > 0.0:
+                raw_sigma = (c_f - m_f) / s_f
+                if math.isfinite(raw_sigma):
+                    sigma_pos = float(raw_sigma)
+
+            bandwidth_pct: Optional[float] = None
+            if m_f > 0.0:
+                raw_bw = (upper2 - lower2) / m_f * 100.0
+                if math.isfinite(raw_bw):
+                    bandwidth_pct = float(raw_bw)
+
+            bands.append(
+                {
+                    "middle": m_f,
+                    "std": s_f,
+                    "upper1": upper1,
+                    "lower1": lower1,
+                    "upper2": upper2,
+                    "lower2": lower2,
+                    "upper3": upper3,
+                    "lower3": lower3,
+                    "sigma_pos": sigma_pos,
+                    "bandwidth_pct": bandwidth_pct,
+                }
+            )
+        return bands
+
     def calculate_sma(self, ohlcv_data: List[OhlcvModel], period: int) -> List[float]:
         """
         単純移動平均 (SMA) を計算する。
@@ -188,6 +272,20 @@ class IndicatorCalculator:
         volume_series = pd.Series([o.volume for o in ohlcv_data], dtype="float64")
         return self._compute_volume_ratio(volume_series, period)
 
+    def calculate_bollinger_bands(
+        self, ohlcv_data: Sequence[OhlcvModel], period: int = 20
+    ) -> List[Optional[Dict[str, Optional[float]]]]:
+        """
+        ボリンジャーバンド（期間 period・母標準偏差 ddof=0）を計算する。
+        データ長 period 未満の各日については None を返す。
+        """
+        if period <= 0:
+            raise ValueError("period は 1 以上を指定してください")
+        if not ohlcv_data:
+            return []
+        close_series = pd.Series([o.close for o in ohlcv_data], dtype="float64")
+        return self._compute_bollinger_bands(close_series, period=period)
+
     def calculate_indicators(
         self,
         ohlcv_data: List[OhlcvModel],
@@ -221,6 +319,8 @@ class IndicatorCalculator:
             "HIGHEST_HIGH_60",
             "HIGHEST_HIGH_250",
         )
+        if len(ohlcv_data) >= 20:
+            required_cache_keys = required_cache_keys + ("BB20",)
         if use_cache:
             cached_data = self.storage.load_json(cache_path)
             if (
@@ -232,6 +332,10 @@ class IndicatorCalculator:
                 and [str(item.get("date", ""))[:10] for item in cached_data] == expected_dates
                 and isinstance(cached_data[-1].get("indicators"), dict)
                 and all(k in cached_data[-1].get("indicators", {}) for k in required_cache_keys)
+                and (
+                    len(ohlcv_data) < 20
+                    or isinstance(cached_data[-1].get("indicators", {}).get("BB20"), dict)
+                )
             ):
                 logger.debug(f"{symbol} のテクニカル指標をキャッシュからロードしました。")
                 return [IndicatorSetModel(**item) for item in cached_data]
@@ -257,6 +361,7 @@ class IndicatorCalculator:
         atr_14 = self._compute_atr(high_series, low_series, close_series, 14)
         atr_20 = self._compute_atr(high_series, low_series, close_series, 20)
         volume_ratio = self._compute_volume_ratio(volume_series, 20)
+        bb_20 = self._compute_bollinger_bands(close_series, 20)
 
         indicator_sets: List[IndicatorSetModel] = []
         for (
@@ -276,6 +381,7 @@ class IndicatorCalculator:
             a14,
             a20,
             vr,
+            bb20_item,
         ) in zip(
             ohlcv_data,
             sma_5,
@@ -293,6 +399,7 @@ class IndicatorCalculator:
             atr_14,
             atr_20,
             volume_ratio,
+            bb_20,
         ):
             indicators: Dict[str, object] = {}
             if not math.isnan(s5):
@@ -324,6 +431,8 @@ class IndicatorCalculator:
                 indicators["ATR20"] = a20
             if vr is not None:
                 indicators["VOLUME_RATIO"] = vr
+            if bb20_item is not None:
+                indicators["BB20"] = bb20_item
 
             indicator_sets.append(
                 IndicatorSetModel.model_construct(
