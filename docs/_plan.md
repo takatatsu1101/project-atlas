@@ -47,6 +47,8 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
     - [パターン一覧](specifications/patterns/pattern_list.md)
     - [指標仕様](specifications/indicators.md)
     - [スコアリング仕様](specifications/scoreing.md)
+    - [GitHub Actions 定期実行・Google Drive 連携仕様](specifications/github_actions_drive_sync.md)
+    - [推奨銘柄チャートビューアー・ボリンジャーバンド仕様・設計書](specifications/chart_viewer.md)
 - **設計 (Design)**: 「どのように」システムを構築し、各モジュールを実装するかを定義しています。
     - [設計の全体概要](design/README.md)
     - [開発環境・実行ガイド](development_guide.md)
@@ -330,6 +332,47 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
         - [x] GitHub Actions ワークフロー YAML の構文・ステップが整合していること。
         - [ ] （Secrets 登録後にユーザー環境にて実施）`workflow_dispatch` で実データ実行〜Drive アップロードまで疎通確認できること。
 
+### 3.7. フェーズ7: 推奨銘柄チャートビューアー＆ボリンジャーバンド対応 (計画中・1要件1PR構成)
+
+GitHub Actions による日次の `gemini_brief_*.md` 生成・Google ドライブ自動同期には一切影響を与えず、推奨銘柄・監視銘柄のエントリー判断と過去推奨銘柄の値動き検証を視覚的に行えるよう、ブリーフへのボリンジャーバンド追記と独立したローカル Web チャートビューアーを整備する（詳細設計: `docs/specifications/chart_viewer.md`）。
+
+- [ ] **PR #1: `gemini_brief_*.md` へのボリンジャーバンド（20日・±1σ/±2σ/±3σ）追記 (`feat/brief-bollinger-bands`)**
+    - **目的**: 推奨銘柄および既存監視銘柄のブリーフ出力にボリンジャーバンド（20日・母標準偏差 `ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）を追記し、Markdown 単体およびビューアーの双方でバンド位置を確認できるようにする。
+    - **対象スコープ**:
+        - [ ] `src/indicator_calculator/calculator.py` に `_compute_bollinger_bands` / `calculate_bollinger_bands` を実装し、`calculate_indicators()` で `BB20`（20日・`ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）を一括ベクトル算出して `required_cache_keys` に `"BB20"` を追加。
+        - [ ] `src/presentation/gemini_brief.py` にて、`as_of_date` 以前の防御的スライス済み `indicator_sets` から `BB20` を参照して `GeminiStockBriefData` へ格納（`indicator_sets` 未指定時のみ `IndicatorCalculator` へフォールバック）。
+        - [ ] 各銘柄詳細ブロック（推奨銘柄・既存監視銘柄）の `#### 多層サポート・レジスタンス＆MA傾き` 内、`構造節目` の直下にボリンジャーバンド行（中心・±1σ・±2σ・±3σ・現在位置・バンド幅）を出力。
+        - [ ] `IndicatorCalculator` の `BB20` 算出・キャッシュ検証テスト、および `gemini_brief.py` の 20営業日未満・ゼロ分散時の安全な `N/A` ハンドリング・先読みバイアス遮断を検証する単体テストを追加。
+    - **変更予定ファイル**:
+        - `src/indicator_calculator/calculator.py`
+        - `tests/unit/indicator_calculator/test_calculator.py`
+        - `src/presentation/gemini_brief.py`
+        - `tests/unit/presentation/test_gemini_brief.py`
+    - **設計上の決定事項**:
+        - 計算責務は `IndicatorCalculator`、表示・整形責務は `Presentation`（`gemini_brief.py`）に分離し、計算定義を単一ソース化する。
+        - スクリーニングのスコア計算（`S002_StrategyScore`）、`Screener` 抽出条件、`.github/workflows/daily_gemini_brief.yml`、ルート `requirements.txt` には一切手を加えない（CI は `data/cache/` 非キャッシュのため影響実質ゼロ）。
+        - ボリンジャーバンド未記載の過去生成済み `gemini_brief_*.md` とも後方互換を維持する（ビューアー側で補完計算）。
+    - **完了条件（テストおよび動作確認）**:
+        - `IndicatorCalculator` の `BB20` 算出・キャッシュ検証および `gemini_brief.py` の先読みバイアス防止・エッジケース・Markdown レンダリングの単体テストを追加し、既存全テストを含めて全件パスすること。
+
+- [ ] **PR #2: 独立ローカル Web チャートビューアー（`viewer/`）の構築 (`feat/local-chart-viewer`)**
+    - **目的**: 手元の Mac 上で Google ドライブ同期フォルダの `gemini_brief_*.md` を直接読み込み、TradingView Lightweight Charts による高機能なチャート分析と過去推奨銘柄の値動き検証を行える独立ローカル Web アプリを構築する。
+    - **対象スコープ**:
+        - [ ] **隔離環境と起動スクリプト**: `viewer/` 配下にビューアー固有コード・`viewer/requirements.txt`・`viewer/.venv/`・`viewer/.cache/price/`・`viewer/.gitignore` を隔離し、Finder ダブルクリックで起動・ブラウザ自動オープンする `viewer/StartAtlasViewer.command`（リポジトリルートを `PYTHONPATH` に設定）を実装。
+        - [ ] **ブリーフ読込＆株価キャッシュ（FastAPI バックエンド）**: 環境変数 `ATLAS_BRIEF_DIR` ＞ Google ドライブ同期フォルダ自動検出 ＞ `./output` フォールバックで `gemini_brief_*.md` を探索・パース（旧形式 BB 未記載 md 互換）。表示対象銘柄の長期株価（2〜3年分）を `yfinance` からオンデマンド取得し `viewer/.cache/price/` に保存。
+        - [ ] **テクニカル再利用＆答え合わせ算出**: テクニカル指標（`SMA5/25/75/200`, `BB20`, `RSI14`, `MACD`）は `src/indicator_calculator` を片方向 import・キャッシュ無効（`use_cache=False, write_cache=False`）で呼び出して単一ソース化し、`viewer/backend/` は週足リサンプル・基準日以降の騰落率・MFE/MAE 集計・チャート用 JSON 整形に専念する API を実装。
+        - [ ] **フロントエンド UI（ダーク基調＋ライト切替・2カラム）**: ヘッダー（過去ブリーフ日付切替・地合いサマリー・更新/テーマ切替）、左サイドバー（推奨・監視銘柄一覧）、右メイン（日足/週足・期間ショートカット・各種オーバーレイ＆Atlas価格ライン・基準日縦線マーカー・RSI/MACD サブペイン同期・答え合わせカード・下部詳細パネル）を実装。
+    - **変更予定ファイル**:
+        - `viewer/` 配下のみ（`viewer/backend/`, `viewer/frontend/`, `viewer/tests/`, `viewer/requirements.txt`, `viewer/StartAtlasViewer.command`, `viewer/.gitignore`）
+    - **設計上の決定事項**:
+        - `src/` から `viewer/` への依存はゼロとし、`viewer/` → `src/indicator_calculator` の片方向参照（キャッシュ無効）で指標計算の重複を排除する。
+        - 既存パイプライン（`src/`, `config/`, `data/`, `.github/`, ルート `requirements.txt`・`venv/`・`.gitignore`）には一切変更・書き込みを加えない。
+        - 個人メールアドレスを含むローカルパスをコードやドキュメントにハードコードしない。
+    - **完了条件（テストおよび動作確認）**:
+        - `viewer/tests/` のパーサー・`technicals`（`IndicatorCalculator` 片方向呼び出し・週足・MFE/MAE）・FastAPI API テストが全件パスすること。
+        - macOS Finder から `StartAtlasViewer.command` で起動でき、実ブリーフ読込・チャート表示（SMA/BB/Atlas価格ライン/RSI/MACD/週足切替）・過去日付答え合わせが正常動作すること。
+        - ルートの既存全テストスイートが影響なく全件パスすること。
+
 ## 4. 今後のマイルストーン
 - [x] 2026/08/31: フェーズ2の「特徴量・パターン追加およびパイプライン結合」完了
 - [x] 2026/11/15: 要件見直し（v0.2.0）および1要件1PR計画の策定完了（PR #1）
@@ -341,8 +384,11 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
 - [x] フェーズ5 PR #4（Step 4）: Phase B 相対力（RS）・業種モメンタム・地合いレジーム導入
 - [x] フェーズ6 PR #1: 後段AI（Gemini / Skill）連携向け高密度ブリーフ出力・監視銘柄追跡・Googleドライブ同期フォルダ連携
 - [ ] フェーズ6 PR #2（将来拡張）: GitHub Actions 自動定期実行＆Google Drive API 直接アップロード
+- [ ] フェーズ7 PR #1: gemini_brief_*.md へのボリンジャーバンド(20日・±1σ/±2σ/±3σ) 追記
+- [ ] フェーズ7 PR #2: 独立ローカル Web チャートビューアー（viewer/）構築（FastAPI + TradingView Lightweight Charts）
 
 ## 5. 実行ログ (最新の作業のみ記載)
+- 2026/11/29: フェーズ7（`gemini_brief_*.md` へのボリンジャーバンド追記 ＆ 独立ローカル Web チャートビューアー `viewer/` 構築）の要件合意・詳細仕様設計・開発計画および関連資料（`docs/specifications/chart_viewer.md`, `docs/specifications/indicators.md`, `docs/_plan.md`, `docs/requirements/requirements.md`, `docs/README.md`, `docs/design/architecture.md`）を更新（`IndicatorCalculator` への `BB20` 計算一元化・`viewer/` からの片方向・キャッシュ無効再利用による責務分離を反映）。
 - 2026/11/20: フェーズ6 PR #1（`feat/gemini-brief-report`）を実施。`PreScreeningCriteria` へ `max_close` を追加し、`config/screening_gemini.yaml`（東証プライム・20日平均売買代金30億円以上・`max_close: 5000.0`・`formats: ["json", "markdown", "gemini"]`）を新設。`src/presentation/gemini_brief.py` にて先読みバイアスを遮断した多層レジサポ（SMA5/25/75/200 傾き、20/60/250日高安、確定スイング高安、60日価格帯別出来高 POC、直近15営業日 OHLCV、1単元資金、+3%上限目安）、市場環境・33業種モメンタム表、既存監視銘柄同梱、およびローカルコピー配信分離（`LocalCopyBriefDelivery`、未マウント時は警告ログに留めローカル出力保護）を実装し、`src/presentation/presenter.py` と `src/main.py`（`--gemini-brief`, `--brief-copy-dir`, `--watch-symbols`）へ統合。全テスト373件（+4サブテスト）パスを確認。
 - 2026/11/20: フェーズ5完了後のスコア重み・閾値チューニング（`feat/tune-phase5-weights-and-thresholds`）を実施。全通過銘柄の特徴量別分位スプレッド分析（奇数月7日探索＋偶数月7日ホールドアウト）に基づき、`StrategyScoreConfig` へファンダメンタルズ特徴量別の相対重み（`fundamental_weight_f001〜f006`、コード既定は後方互換の均等 `1.0`、欠損時自動再配分・非正/非有限ガード付き）を追加し、`config/screening.yaml` を最適化した（ファンダ重み: `F003=0.50, F002=0.20, F006=0.15, F001/F004/F005=0.05`、押し目/ブレイクのファンダ配分 `0.10→0.22`、`breakout_weight_v001: 0.35→0.22`、`double_bottom_bonus_max: 10.0→6.0`、`MarketContext` 補正上限 `rs: 4.5, sector_momentum: 2.5, relative_valuation: 5.5, total_cap: 10.0`）。全テスト364件（+4サブテスト）パスを確認。
   - **探索セット（奇数月7基準日 `2025-07-01 〜 2026-07-01`・140件・Step 1〜4 と同一条件）**:

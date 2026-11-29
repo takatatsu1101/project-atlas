@@ -86,10 +86,13 @@ ProjectAtlas/
 │   ├── model/       # 共通データモデル
 │   ├── common/      # 共通処理
 │   └── utils/       # 汎用ユーティリティ
-└── tests/           # テストコード
+├── tests/           # テストコード
+└── viewer/          # 独立ローカル Web チャートビューアー（依存・仮想環境・キャッシュを完全隔離）
 ```
 
-各モジュールの詳細なクラス構成や内部構造は、それぞれの設計書（`indicator.md`、`feature_engine.md`、`score_engine.md` など）で定義する。本設計書では、システム全体のモジュール構成と責務の分離を示すことを目的とする。
+> **コア分析パイプラインと独立ビューアーの分離原則**: `src/` は `viewer/` に一切依存せず、逆に `viewer/` は `viewer/requirements.txt`・`viewer/.venv/`・`viewer/.cache/` に隔離した上で `src/indicator_calculator` のみを片方向参照（`use_cache=False, write_cache=False`）してテクニカル指標計算を単一ソース化する。ブリーフ受け渡しは生成済みの `gemini_brief_*.md` を介して疎結合に行い、既存 CI や `data/` への非干渉を保証する。
+
+各モジュールの詳細なクラス構成や内部構造は、それぞれの設計書（`indicator.md`、`feature_engine.md`、`score_engine.md`、`specifications/chart_viewer.md` など）で定義する。本設計書では、システム全体のモジュール構成と責務の分離を示すことを目的とする。
 
 -   **データ層 (Data Layer):** `Data Collector` が外部データソースからデータを取得し、ストレージ層へ保存する。ストレージ層には OHLCV、財務データ、および計算結果のキャッシュなどを保持する。
 -   **コア分析層 (Core Analysis Layer):** `Indicator Calculator`、`Feature Engine`、`Pattern Detector`、`Score Engine` が取得されたデータを基に、テクニカル指標の計算、特徴量の抽出、チャートパターンの検出、最終的なスコアリングを行う。
