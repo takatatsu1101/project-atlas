@@ -1,0 +1,777 @@
+/**
+ * TradingView Lightweight Charts (v4.2.3) チャート管理クラス
+ * メインチャート（ローソク足・出来高・SMA・BB20・Atlas価格ライン・基準日縦線）と
+ * サブペイン（RSI14 / MACD）の横軸同期・テーマ連動を担う。
+ */
+
+(function () {
+  "use strict";
+
+  const THEMES = {
+    dark: {
+      bg: "#0f141b",
+      text: "#9aa6b2",
+      grid: "rgba(48, 54, 61, 0.45)",
+      border: "#2d3643",
+      up: "#2ea043",
+      down: "#f85149",
+      volUp: "rgba(46, 160, 67, 0.35)",
+      volDown: "rgba(248, 81, 73, 0.35)",
+      crosshair: "#6e7781",
+    },
+    light: {
+      bg: "#ffffff",
+      text: "#57606a",
+      grid: "rgba(208, 215, 222, 0.65)",
+      border: "#d8dee6",
+      up: "#1a7f37",
+      down: "#cf222e",
+      volUp: "rgba(26, 127, 55, 0.28)",
+      volDown: "rgba(207, 34, 46, 0.28)",
+      crosshair: "#768390",
+    },
+  };
+
+  function buildBaseChartOptions(container, themeName, showTimeScale) {
+    const t = THEMES[themeName] || THEMES.dark;
+    const width = Math.max(container.clientWidth || 600, 200);
+    const height = Math.max(container.clientHeight || 135, 100);
+    return {
+      width,
+      height,
+      layout: {
+        background: { type: "solid", color: t.bg },
+        textColor: t.text,
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: t.grid },
+        horzLines: { color: t.grid },
+      },
+      crosshair: {
+        mode: window.LightweightCharts.CrosshairMode.Normal,
+        vertLine: { color: t.crosshair, width: 1, style: 2 },
+        horzLine: { color: t.crosshair, width: 1, style: 2 },
+      },
+      rightPriceScale: {
+        borderColor: t.border,
+        minimumWidth: 68,
+      },
+      timeScale: {
+        borderColor: t.border,
+        visible: showTimeScale,
+        timeVisible: false,
+        rightOffset: 6,
+      },
+      localization: {
+        dateFormat: "yyyy-MM-dd",
+      },
+    };
+  }
+
+  class AtlasChartManager {
+    constructor(opts) {
+      this.mainEl = opts.mainEl;
+      this.rsiEl = opts.rsiEl;
+      this.macdEl = opts.macdEl;
+      this.rsiWrapEl = opts.rsiWrapEl;
+      this.macdWrapEl = opts.macdWrapEl;
+      this.mainLegendEl = opts.mainLegendEl;
+      this.rsiLegendEl = opts.rsiLegendEl;
+      this.macdLegendEl = opts.macdLegendEl;
+      this.asOfLines = opts.asOfLines || {};
+
+      this.theme = opts.theme || "dark";
+      this.rangeKey = opts.rangeKey || "1Y";
+      this.toggles = Object.assign(
+        {
+          sma: true,
+          bb: true,
+          atlasLines: true,
+          asOfLine: true,
+          volume: true,
+          rsi: true,
+          macd: true,
+        },
+        opts.toggles || {}
+      );
+
+      this.currentPayload = null;
+      this.currentStockBrief = null;
+      this.atlasPriceLines = [];
+      this.isSyncingRange = false;
+      this.isSyncingCrosshair = false;
+
+      this.timeMaps = {
+        close: new Map(),
+        rsi: new Map(),
+        macd: new Map(),
+        bar: new Map(),
+        bbMid: new Map(),
+        bbU2: new Map(),
+        bbL2: new Map(),
+      };
+
+      this._initCharts();
+      this._initResizeObserver();
+    }
+
+    _initCharts() {
+      const LWC = window.LightweightCharts;
+      const LineStyle = LWC.LineStyle;
+
+      // メインチャート
+      this.mainChart = LWC.createChart(
+        this.mainEl,
+        buildBaseChartOptions(this.mainEl, this.theme, true)
+      );
+      this.mainChart.priceScale("right").applyOptions({
+        scaleMargins: { top: 0.08, bottom: 0.22 },
+      });
+
+      const t = THEMES[this.theme] || THEMES.dark;
+      this.candleSeries = this.mainChart.addCandlestickSeries({
+        upColor: t.up,
+        downColor: t.down,
+        wickUpColor: t.up,
+        wickDownColor: t.down,
+        borderVisible: false,
+      });
+
+      this.volumeSeries = this.mainChart.addHistogramSeries({
+        priceFormat: { type: "volume" },
+        priceScaleId: "",
+      });
+      this.volumeSeries.priceScale().applyOptions({
+        scaleMargins: { top: 0.82, bottom: 0 },
+      });
+
+      // SMA 系列
+      this.smaSeries = {
+        sma5: this.mainChart.addLineSeries({
+          color: "#f59e0b",
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "SMA5",
+        }),
+        sma25: this.mainChart.addLineSeries({
+          color: "#38bdf8",
+          lineWidth: 1.5,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "SMA25",
+        }),
+        sma75: this.mainChart.addLineSeries({
+          color: "#a855f7",
+          lineWidth: 1.5,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "SMA75",
+        }),
+        sma200: this.mainChart.addLineSeries({
+          color: "#ec4899",
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "SMA200",
+        }),
+      };
+
+      // BB20 系列（中心・±1σ・±2σ・±3σ）
+      this.bbSeries = {
+        upper3: this.mainChart.addLineSeries({
+          color: "rgba(248, 113, 113, 0.72)",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "+3σ",
+        }),
+        upper2: this.mainChart.addLineSeries({
+          color: "rgba(251, 146, 60, 0.9)",
+          lineWidth: 1.5,
+          lineStyle: LineStyle.Solid,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "+2σ",
+        }),
+        upper1: this.mainChart.addLineSeries({
+          color: "rgba(96, 165, 250, 0.65)",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "+1σ",
+        }),
+        middle: this.mainChart.addLineSeries({
+          color: "rgba(148, 163, 184, 0.95)",
+          lineWidth: 1.2,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "BB中心",
+        }),
+        lower1: this.mainChart.addLineSeries({
+          color: "rgba(96, 165, 250, 0.65)",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "-1σ",
+        }),
+        lower2: this.mainChart.addLineSeries({
+          color: "rgba(52, 211, 153, 0.9)",
+          lineWidth: 1.5,
+          lineStyle: LineStyle.Solid,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "-2σ",
+        }),
+        lower3: this.mainChart.addLineSeries({
+          color: "rgba(45, 212, 191, 0.72)",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: "-3σ",
+        }),
+      };
+
+      // RSI サブペイン
+      this.rsiChart = LWC.createChart(
+        this.rsiEl,
+        buildBaseChartOptions(this.rsiEl, this.theme, true)
+      );
+      this.rsiSeries = this.rsiChart.addLineSeries({
+        color: "#60a5fa",
+        lineWidth: 1.5,
+        priceLineVisible: false,
+        title: "RSI14",
+      });
+      this.rsiSeries.createPriceLine({
+        price: 70,
+        color: "rgba(248, 81, 73, 0.55)",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: "70",
+      });
+      this.rsiSeries.createPriceLine({
+        price: 30,
+        color: "rgba(46, 160, 67, 0.55)",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: "30",
+      });
+
+      // MACD サブペイン
+      this.macdChart = LWC.createChart(
+        this.macdEl,
+        buildBaseChartOptions(this.macdEl, this.theme, true)
+      );
+      this.macdHistSeries = this.macdChart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      this.macdLineSeries = this.macdChart.addLineSeries({
+        color: "#38bdf8",
+        lineWidth: 1.5,
+        priceLineVisible: false,
+        title: "MACD",
+      });
+      this.macdSignalSeries = this.macdChart.addLineSeries({
+        color: "#f59e0b",
+        lineWidth: 1.5,
+        priceLineVisible: false,
+        title: "Signal",
+      });
+
+      this._bindSyncEvents();
+      this._applyVisibility();
+    }
+
+    _bindSyncEvents() {
+      const pairs = [
+        { name: "main", chart: this.mainChart },
+        { name: "rsi", chart: this.rsiChart },
+        { name: "macd", chart: this.macdChart },
+      ];
+
+      for (const src of pairs) {
+        src.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+          if (this.isSyncingRange || !range) {
+            this.updateAsOfVerticalLines();
+            return;
+          }
+          this.isSyncingRange = true;
+          try {
+            for (const dst of pairs) {
+              if (dst.name !== src.name) {
+                try {
+                  dst.chart.timeScale().setVisibleLogicalRange(range);
+                } catch (_err) {
+                  // サブペイン非表示時やデータ空時は無視
+                }
+              }
+            }
+          } finally {
+            this.isSyncingRange = false;
+          }
+          this.updateAsOfVerticalLines();
+        });
+
+        src.chart.subscribeCrosshairMove((param) => {
+          if (this.isSyncingCrosshair) {
+            return;
+          }
+          this.isSyncingCrosshair = true;
+          try {
+            const timeKey = typeof param.time === "string" ? param.time : null;
+            this._updateLegends(timeKey);
+            for (const dst of pairs) {
+              if (dst.name === src.name) continue;
+              if (!timeKey) {
+                dst.chart.clearCrosshairPosition();
+                continue;
+              }
+              let targetSeries = null;
+              let targetVal = null;
+              if (dst.name === "main" && this.timeMaps.close.has(timeKey)) {
+                targetSeries = this.candleSeries;
+                targetVal = this.timeMaps.close.get(timeKey);
+              } else if (dst.name === "rsi" && this.timeMaps.rsi.has(timeKey)) {
+                targetSeries = this.rsiSeries;
+                targetVal = this.timeMaps.rsi.get(timeKey);
+              } else if (dst.name === "macd" && this.timeMaps.macd.has(timeKey)) {
+                targetSeries = this.macdLineSeries;
+                targetVal = this.timeMaps.macd.get(timeKey);
+              }
+              if (targetSeries && targetVal !== null && targetVal !== undefined) {
+                dst.chart.setCrosshairPosition(targetVal, timeKey, targetSeries);
+              } else {
+                dst.chart.clearCrosshairPosition();
+              }
+            }
+          } finally {
+            this.isSyncingCrosshair = false;
+          }
+        });
+      }
+    }
+
+    _initResizeObserver() {
+      const entries = [
+        { el: this.mainEl, chart: this.mainChart },
+        { el: this.rsiEl, chart: this.rsiChart },
+        { el: this.macdEl, chart: this.macdChart },
+      ];
+      if (typeof ResizeObserver === "undefined") {
+        window.addEventListener("resize", () => this.resizeAll());
+        return;
+      }
+      this.resizeObserver = new ResizeObserver(() => {
+        for (const item of entries) {
+          if (item.el.clientWidth > 0 && item.el.clientHeight > 0) {
+            item.chart.applyOptions({
+              width: item.el.clientWidth,
+              height: item.el.clientHeight,
+            });
+          }
+        }
+        this.updateAsOfVerticalLines();
+      });
+      for (const item of entries) {
+        this.resizeObserver.observe(item.el);
+      }
+    }
+
+    resizeAll() {
+      const pairs = [
+        [this.mainEl, this.mainChart],
+        [this.rsiEl, this.rsiChart],
+        [this.macdEl, this.macdChart],
+      ];
+      for (const [el, chart] of pairs) {
+        if (el.clientWidth > 0 && el.clientHeight > 0) {
+          chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+        }
+      }
+      this.updateAsOfVerticalLines();
+    }
+
+    applyTheme(themeName) {
+      this.theme = themeName === "light" ? "light" : "dark";
+      const t = THEMES[this.theme];
+      for (const chart of [this.mainChart, this.rsiChart, this.macdChart]) {
+        chart.applyOptions({
+          layout: {
+            background: { type: "solid", color: t.bg },
+            textColor: t.text,
+          },
+          grid: {
+            vertLines: { color: t.grid },
+            horzLines: { color: t.grid },
+          },
+          crosshair: {
+            vertLine: { color: t.crosshair },
+            horzLine: { color: t.crosshair },
+          },
+          rightPriceScale: { borderColor: t.border },
+          timeScale: { borderColor: t.border },
+        });
+      }
+      this.candleSeries.applyOptions({
+        upColor: t.up,
+        downColor: t.down,
+        wickUpColor: t.up,
+        wickDownColor: t.down,
+      });
+      if (this.currentPayload) {
+        this._updateVolumeColors(this.currentPayload.bars || []);
+      }
+    }
+
+    _updateVolumeColors(bars) {
+      const t = THEMES[this.theme] || THEMES.dark;
+      this.volumeSeries.setData(
+        bars.map((b) => ({
+          time: b.time,
+          value: b.volume,
+          color: b.close >= b.open ? t.volUp : t.volDown,
+        }))
+      );
+    }
+
+    setToggles(nextToggles) {
+      Object.assign(this.toggles, nextToggles);
+      this._applyVisibility();
+      this._syncAtlasPriceLines();
+      this._syncAsOfMarkersAndLines();
+      this.resizeAll();
+      if (this.currentPayload) {
+        const range = this.mainChart.timeScale().getVisibleLogicalRange();
+        if (range) {
+          this.isSyncingRange = true;
+          try {
+            if (this.toggles.rsi) this.rsiChart.timeScale().setVisibleLogicalRange(range);
+            if (this.toggles.macd) this.macdChart.timeScale().setVisibleLogicalRange(range);
+          } catch (_err) {
+            // ignore
+          } finally {
+            this.isSyncingRange = false;
+          }
+        }
+      }
+      this.updateAsOfVerticalLines();
+    }
+
+    clear() {
+      this.currentPayload = null;
+      this.currentStockBrief = null;
+      for (const map of Object.values(this.timeMaps)) {
+        map.clear();
+      }
+      this._syncAtlasPriceLines();
+      this.candleSeries.setMarkers([]);
+      this.candleSeries.setData([]);
+      this.volumeSeries.setData([]);
+      for (const s of Object.values(this.smaSeries)) {
+        s.setData([]);
+      }
+      for (const s of Object.values(this.bbSeries)) {
+        s.setData([]);
+      }
+      this.rsiSeries.setData([]);
+      this.macdHistSeries.setData([]);
+      this.macdLineSeries.setData([]);
+      this.macdSignalSeries.setData([]);
+      this.updateAsOfVerticalLines();
+      if (this.mainLegendEl) this.mainLegendEl.textContent = "OHLCV / SMA / BB20";
+      if (this.rsiLegendEl) {
+        this.rsiLegendEl.innerHTML = 'RSI (14) <span class="legend-note">70 / 30 ガイド</span>';
+      }
+      if (this.macdLegendEl) this.macdLegendEl.textContent = "MACD (12, 26, 9)";
+    }
+
+    _applyVisibility() {
+      for (const s of Object.values(this.smaSeries)) {
+        s.applyOptions({ visible: Boolean(this.toggles.sma) });
+      }
+      for (const s of Object.values(this.bbSeries)) {
+        s.applyOptions({ visible: Boolean(this.toggles.bb) });
+      }
+      this.volumeSeries.applyOptions({ visible: Boolean(this.toggles.volume) });
+
+      if (this.rsiWrapEl) {
+        this.rsiWrapEl.classList.toggle("hidden", !this.toggles.rsi);
+      }
+      if (this.macdWrapEl) {
+        this.macdWrapEl.classList.toggle("hidden", !this.toggles.macd);
+      }
+    }
+
+    setData(payload, stockBrief) {
+      this.currentPayload = payload;
+      this.currentStockBrief = stockBrief || null;
+
+      const bars = payload.bars || [];
+      const inds = payload.indicators || {};
+
+      this.timeMaps.close.clear();
+      this.timeMaps.rsi.clear();
+      this.timeMaps.macd.clear();
+      this.timeMaps.bar.clear();
+      this.timeMaps.bbMid.clear();
+      this.timeMaps.bbU2.clear();
+      this.timeMaps.bbL2.clear();
+
+      for (const b of bars) {
+        this.timeMaps.close.set(b.time, b.close);
+        this.timeMaps.bar.set(b.time, b);
+      }
+      for (const pt of inds.rsi14 || []) {
+        this.timeMaps.rsi.set(pt.time, pt.value);
+      }
+      for (const pt of (inds.macd && inds.macd.macd) || []) {
+        this.timeMaps.macd.set(pt.time, pt.value);
+      }
+      const bb = inds.bb20 || {};
+      for (const pt of bb.middle || []) this.timeMaps.bbMid.set(pt.time, pt.value);
+      for (const pt of bb.upper2 || []) this.timeMaps.bbU2.set(pt.time, pt.value);
+      for (const pt of bb.lower2 || []) this.timeMaps.bbL2.set(pt.time, pt.value);
+
+      this.candleSeries.setData(
+        bars.map((b) => ({
+          time: b.time,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+        }))
+      );
+      this._updateVolumeColors(bars);
+
+      this.smaSeries.sma5.setData(inds.sma5 || []);
+      this.smaSeries.sma25.setData(inds.sma25 || []);
+      this.smaSeries.sma75.setData(inds.sma75 || []);
+      this.smaSeries.sma200.setData(inds.sma200 || []);
+
+      for (const key of Object.keys(this.bbSeries)) {
+        this.bbSeries[key].setData(bb[key] || []);
+      }
+
+      this.rsiSeries.setData(inds.rsi14 || []);
+
+      const macdObj = inds.macd || {};
+      const tTheme = THEMES[this.theme] || THEMES.dark;
+      this.macdHistSeries.setData(
+        (macdObj.histogram || []).map((pt) => ({
+          time: pt.time,
+          value: pt.value,
+          color: pt.value >= 0 ? tTheme.volUp : tTheme.volDown,
+        }))
+      );
+      this.macdLineSeries.setData(macdObj.macd || []);
+      this.macdSignalSeries.setData(macdObj.signal || []);
+
+      this._applyVisibility();
+      this._syncAtlasPriceLines();
+      this._syncAsOfMarkersAndLines();
+      this.setVisibleRangeKey(this.rangeKey);
+      this._updateLegends(bars.length ? bars[bars.length - 1].time : null);
+    }
+
+    _syncAtlasPriceLines() {
+      for (const line of this.atlasPriceLines) {
+        try {
+          this.candleSeries.removePriceLine(line);
+        } catch (_err) {
+          // ignore
+        }
+      }
+      this.atlasPriceLines = [];
+
+      if (!this.toggles.atlasLines || !this.currentStockBrief) {
+        return;
+      }
+
+      const LineStyle = window.LightweightCharts.LineStyle;
+      const specs = [
+        {
+          price: this.currentStockBrief.poc_60d,
+          color: "#a78bfa",
+          style: LineStyle.Dashed,
+          title: "60日POC",
+        },
+        {
+          price: this.currentStockBrief.swing_high,
+          color: "#f87171",
+          style: LineStyle.Dotted,
+          title: "戻り高値",
+        },
+        {
+          price: this.currentStockBrief.swing_low,
+          color: "#34d399",
+          style: LineStyle.Dotted,
+          title: "押し安値",
+        },
+        {
+          price: this.currentStockBrief.gap_up_limit_price,
+          color: "#fbbf24",
+          style: LineStyle.LargeDashed,
+          title: "+3%上限",
+        },
+      ];
+
+      for (const spec of specs) {
+        if (typeof spec.price === "number" && Number.isFinite(spec.price) && spec.price > 0) {
+          this.atlasPriceLines.push(
+            this.candleSeries.createPriceLine({
+              price: spec.price,
+              color: spec.color,
+              lineWidth: 1,
+              lineStyle: spec.style,
+              axisLabelVisible: true,
+              title: spec.title,
+            })
+          );
+        }
+      }
+    }
+
+    _syncAsOfMarkersAndLines() {
+      const markerTime =
+        this.currentPayload && this.toggles.asOfLine
+          ? this.currentPayload.as_of_marker_time
+          : null;
+
+      if (markerTime) {
+        this.candleSeries.setMarkers([
+          {
+            time: markerTime,
+            position: "aboveBar",
+            color: "#fbbf24",
+            shape: "arrowDown",
+            text: `基準日 ${this.currentPayload.as_of_date || markerTime}`,
+          },
+        ]);
+      } else {
+        this.candleSeries.setMarkers([]);
+      }
+      this.updateAsOfVerticalLines();
+    }
+
+    updateAsOfVerticalLines() {
+      const markerTime =
+        this.currentPayload && this.toggles.asOfLine
+          ? this.currentPayload.as_of_marker_time
+          : null;
+
+      const paneEntries = [
+        { lineEl: this.asOfLines.main, containerEl: this.mainEl, chart: this.mainChart },
+        { lineEl: this.asOfLines.rsi, containerEl: this.rsiEl, chart: this.rsiChart },
+        { lineEl: this.asOfLines.macd, containerEl: this.macdEl, chart: this.macdChart },
+      ];
+
+      if (!markerTime) {
+        for (const entry of paneEntries) {
+          if (entry.lineEl) entry.lineEl.classList.add("hidden");
+        }
+        return;
+      }
+
+      for (const entry of paneEntries) {
+        const { lineEl, containerEl, chart } = entry;
+        if (!lineEl || !containerEl || !chart) continue;
+        if (containerEl.clientWidth <= 0) {
+          lineEl.classList.add("hidden");
+          continue;
+        }
+        const x = chart.timeScale().timeToCoordinate(markerTime);
+        const rightScale = chart.priceScale("right");
+        const rightWidth =
+          rightScale && typeof rightScale.width === "function" ? rightScale.width() : 68;
+        const plotWidth = Math.max(0, containerEl.clientWidth - rightWidth);
+        if (x === null || !Number.isFinite(x) || x < 0 || x > plotWidth) {
+          lineEl.classList.add("hidden");
+        } else {
+          lineEl.classList.remove("hidden");
+          lineEl.style.left = `${Math.round(x)}px`;
+        }
+      }
+    }
+
+    setVisibleRangeKey(rangeKey) {
+      this.rangeKey = rangeKey || "1Y";
+      const bars = (this.currentPayload && this.currentPayload.bars) || [];
+      if (!bars.length) return;
+
+      if (this.rangeKey === "ALL") {
+        this.mainChart.timeScale().fitContent();
+        this.rsiChart.timeScale().fitContent();
+        this.macdChart.timeScale().fitContent();
+        requestAnimationFrame(() => this.updateAsOfVerticalLines());
+        return;
+      }
+
+      const monthsMap = { "3M": 3, "6M": 6, "1Y": 12, "2Y": 24 };
+      const months = monthsMap[this.rangeKey] || 12;
+
+      const lastTime = bars[bars.length - 1].time;
+      const toDate = new Date(`${lastTime}T00:00:00Z`);
+      const fromDate = new Date(toDate);
+      fromDate.setUTCMonth(fromDate.getUTCMonth() - months);
+      const fromStr = fromDate.toISOString().slice(0, 10);
+      const firstTime = bars[0].time;
+      const effectiveFrom = fromStr < firstTime ? firstTime : fromStr;
+
+      try {
+        this.mainChart.timeScale().setVisibleRange({
+          from: effectiveFrom,
+          to: lastTime,
+        });
+      } catch (_err) {
+        this.mainChart.timeScale().fitContent();
+      }
+      requestAnimationFrame(() => this.updateAsOfVerticalLines());
+    }
+
+    _updateLegends(timeKey) {
+      const bars = (this.currentPayload && this.currentPayload.bars) || [];
+      const key = timeKey || (bars.length ? bars[bars.length - 1].time : null);
+      if (!key) {
+        if (this.mainLegendEl) this.mainLegendEl.textContent = "OHLCV / SMA / BB20";
+        return;
+      }
+
+      const b = this.timeMaps.bar.get(key);
+      if (b && this.mainLegendEl) {
+        const mid = this.timeMaps.bbMid.get(key);
+        const u2 = this.timeMaps.bbU2.get(key);
+        const l2 = this.timeMaps.bbL2.get(key);
+        const bbText =
+          mid !== undefined && u2 !== undefined && l2 !== undefined
+            ? ` | BB中心 ${Math.round(mid).toLocaleString()} (±2σ ${Math.round(l2).toLocaleString()}〜${Math.round(u2).toLocaleString()})`
+            : "";
+        this.mainLegendEl.textContent =
+          `${b.time}  O:${Math.round(b.open).toLocaleString()}  H:${Math.round(b.high).toLocaleString()}  L:${Math.round(b.low).toLocaleString()}  C:${Math.round(b.close).toLocaleString()}  出来高:${Number(b.volume).toLocaleString()}${bbText}`;
+      }
+
+      if (this.rsiLegendEl) {
+        const rv = this.timeMaps.rsi.get(key);
+        const rvText = rv !== undefined ? rv.toFixed(2) : "-";
+        this.rsiLegendEl.innerHTML = `RSI (14): <strong>${rvText}</strong> <span class="legend-note">70 / 30 ガイド</span>`;
+      }
+
+      if (this.macdLegendEl) {
+        const mv = this.timeMaps.macd.get(key);
+        const mvText = mv !== undefined ? mv.toFixed(2) : "-";
+        this.macdLegendEl.innerHTML = `MACD (12, 26, 9): <strong>${mvText}</strong>`;
+      }
+    }
+  }
+
+  window.AtlasChartManager = AtlasChartManager;
+})();

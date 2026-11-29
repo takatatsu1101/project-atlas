@@ -332,7 +332,7 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
         - [x] GitHub Actions ワークフロー YAML の構文・ステップが整合していること。
         - [ ] （Secrets 登録後にユーザー環境にて実施）`workflow_dispatch` で実データ実行〜Drive アップロードまで疎通確認できること。
 
-### 3.7. フェーズ7: 推奨銘柄チャートビューアー＆ボリンジャーバンド対応 (計画中・1要件1PR構成)
+### 3.7. フェーズ7: 推奨銘柄チャートビューアー＆ボリンジャーバンド対応 (完了・1要件1PR構成)
 
 GitHub Actions による日次の `gemini_brief_*.md` 生成・Google ドライブ自動同期には一切影響を与えず、推奨銘柄・監視銘柄のエントリー判断と過去推奨銘柄の値動き検証を視覚的に行えるよう、ブリーフへのボリンジャーバンド追記と独立したローカル Web チャートビューアーを整備する（詳細設計: `docs/specifications/chart_viewer.md`）。
 
@@ -355,13 +355,13 @@ GitHub Actions による日次の `gemini_brief_*.md` 生成・Google ドライ�
     - **完了条件（テストおよび動作確認）**:
         - `IndicatorCalculator` の `BB20` 算出・キャッシュ検証および `gemini_brief.py` の先読みバイアス防止・エッジケース・Markdown レンダリングの単体テストを追加し、既存全テストを含めて全件パスすること。
 
-- [ ] **PR #2: 独立ローカル Web チャートビューアー（`viewer/`）の構築 (`feat/local-chart-viewer`)**
+- [x] **PR #2: 独立ローカル Web チャートビューアー（`viewer/`）の構築 (`feat/local-chart-viewer`)**
     - **目的**: 手元の Mac 上で Google ドライブ同期フォルダの `gemini_brief_*.md` を直接読み込み、TradingView Lightweight Charts による高機能なチャート分析と過去推奨銘柄の値動き検証を行える独立ローカル Web アプリを構築する。
     - **対象スコープ**:
-        - [ ] **隔離環境と起動スクリプト**: `viewer/` 配下にビューアー固有コード・`viewer/requirements.txt`・`viewer/.venv/`・`viewer/.cache/price/`・`viewer/.gitignore` を隔離し、Finder ダブルクリックで起動・ブラウザ自動オープンする `viewer/StartAtlasViewer.command`（リポジトリルートを `PYTHONPATH` に設定）を実装。
-        - [ ] **ブリーフ読込＆株価キャッシュ（FastAPI バックエンド）**: 環境変数 `ATLAS_BRIEF_DIR` ＞ Google ドライブ同期フォルダ自動検出 ＞ `./output` フォールバックで `gemini_brief_*.md` を探索・パース（旧形式 BB 未記載 md 互換）。表示対象銘柄の長期株価（2〜3年分）を `yfinance` からオンデマンド取得し `viewer/.cache/price/` に保存。
-        - [ ] **テクニカル再利用＆答え合わせ算出**: テクニカル指標（`SMA5/25/75/200`, `BB20`, `RSI14`, `MACD`）は `src/indicator_calculator` を片方向 import・キャッシュ無効（`use_cache=False, write_cache=False`）で呼び出して単一ソース化し、`viewer/backend/` は週足リサンプル・基準日以降の騰落率・MFE/MAE 集計・チャート用 JSON 整形に専念する API を実装。
-        - [ ] **フロントエンド UI（ダーク基調＋ライト切替・2カラム）**: ヘッダー（過去ブリーフ日付切替・地合いサマリー・更新/テーマ切替）、左サイドバー（推奨・監視銘柄一覧）、右メイン（日足/週足・期間ショートカット・各種オーバーレイ＆Atlas価格ライン・基準日縦線マーカー・RSI/MACD サブペイン同期・答え合わせカード・下部詳細パネル）を実装。
+        - [x] **隔離環境と起動スクリプト**: `viewer/` 配下にビューアー固有コード・`viewer/requirements.txt`・`viewer/.venv/`・`viewer/.cache/price/`・`viewer/.gitignore` を隔離し、Finder ダブルクリックで起動・ブラウザ自動オープンする `viewer/StartAtlasViewer.command`（リポジトリルートを `PYTHONPATH` に設定）を実装。
+        - [x] **ブリーフ読込＆株価キャッシュ（FastAPI バックエンド）**: 環境変数 `ATLAS_BRIEF_DIR` ＞ Google ドライブ同期フォルダ自動検出 ＞ `./output` フォールバックで `gemini_brief_*.md` を探索・パース（旧形式 BB 未記載 md 互換）。表示対象銘柄の長期株価（2〜3年分）を `yfinance` からオンデマンド取得し `viewer/.cache/price/` に保存。
+        - [x] **テクニカル再利用＆答え合わせ算出**: テクニカル指標（`SMA5/25/75/200`, `BB20`, `RSI14`, `MACD`）は `src/indicator_calculator` を片方向 import・キャッシュ無効（`use_cache=False, write_cache=False`）で呼び出して単一ソース化し、`viewer/backend/` は週足リサンプル・基準日以降の騰落率・MFE/MAE 集計・チャート用 JSON 整形に専念する API を実装。
+        - [x] **フロントエンド UI（ダーク基調＋ライト切替・2カラム）**: ヘッダー（過去ブリーフ日付切替・地合いサマリー・更新/テーマ切替）、左サイドバー（推奨・監視銘柄一覧）、右メイン（日足/週足・期間ショートカット・各種オーバーレイ＆Atlas価格ライン・基準日縦線マーカー・RSI/MACD サブペイン同期・答え合わせカード・下部詳細パネル）を実装。
     - **変更予定ファイル**:
         - `viewer/` 配下のみ（`viewer/backend/`, `viewer/frontend/`, `viewer/tests/`, `viewer/requirements.txt`, `viewer/StartAtlasViewer.command`, `viewer/.gitignore`）
     - **設計上の決定事項**:
@@ -385,9 +385,10 @@ GitHub Actions による日次の `gemini_brief_*.md` 生成・Google ドライ�
 - [x] フェーズ6 PR #1: 後段AI（Gemini / Skill）連携向け高密度ブリーフ出力・監視銘柄追跡・Googleドライブ同期フォルダ連携
 - [ ] フェーズ6 PR #2（将来拡張）: GitHub Actions 自動定期実行＆Google Drive API 直接アップロード
 - [x] フェーズ7 PR #1: gemini_brief_*.md へのボリンジャーバンド(20日・±1σ/±2σ/±3σ) 追記
-- [ ] フェーズ7 PR #2: 独立ローカル Web チャートビューアー（viewer/）構築（FastAPI + TradingView Lightweight Charts）
+- [x] フェーズ7 PR #2: 独立ローカル Web チャートビューアー（viewer/）構築（FastAPI + TradingView Lightweight Charts）
 
 ## 5. 実行ログ (最新の作業のみ記載)
+- 2026/11/29: フェーズ7 PR #2（`feat/local-chart-viewer`）を実施。既存パイプライン（`src/`, `config/`, `data/`, `.github/`, ルート `requirements.txt`/`.gitignore`）に一切変更を加えず、`viewer/` 配下へ完全に隔離した独立ローカル Web チャートビューアーを構築。`viewer/backend/`（`brief_locator.py`: Google Drive 同期フォルダ自動検出・アカウント名秘匿マスク・重複統合、`brief_parser.py`: BB 記載あり/なし双方対応パーサー、`price_service.py`: `yfinance` 長期株価オンデマンド取得＆`viewer/.cache/price/` Parquet キャッシュ、`technicals.py`: `IndicatorCalculator` 片方向・キャッシュ無効呼び出しによる統一算出＆週足変換＆先読み遮断 `as_of_bb20`＆基準日以降リターン/MFE/MAE 集計、`main.py`: FastAPI ルータ）、`viewer/frontend/`（TradingView Lightweight Charts v4.2.3 同梱・ダーク/ライト切替・2カラム・SMA5/25/75/200・BB20 ±1σ〜±3σ・Atlas 価格ライン・基準日縦線・RSI14/MACD 同期サブペイン・答え合わせバー・詳細パネル）、および macOS 起動スクリプト `viewer/StartAtlasViewer.command` を実装。`viewer/tests`（13件）およびルート全テスト（396件+19サブテスト）の全パス、Google ドライブ実ブリーフ・Yahoo Finance 実データによる API/HTML 疎通確認、ならびに `atlas-reviewer` によるレビュー承認を確認した。
 - 2026/11/29: フェーズ7 PR #1（`feat/brief-bollinger-bands`）を実施。`IndicatorCalculator`（`src/indicator_calculator/calculator.py`）に `_compute_bollinger_bands` / `calculate_bollinger_bands` を実装し、`calculate_indicators()` へ 20 営業日ボリンジャーバンド（`BB20`・母標準偏差 `ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）の一括ベクトル算出および 20 本以上データ向けの `required_cache_keys` 検証を追加（先行変動後のゼロ分散における浮動小数点丸め誤差を `max == min` 判定で厳密化し、`inf`/オーバーフロー防御を実施）。さらに `src/presentation/gemini_brief.py` にて `as_of_date` 以下へスライス済み `indicator_sets` からの `BB20` 参照（未指定・破損時のみ `IndicatorCalculator` へフォールバック）および推奨銘柄・監視銘柄双方の `構造節目` 直下へのボリンジャーバンド行出力を統合。単体テスト拡充・全テスト（396件+19サブテスト）パスおよび `atlas-reviewer` によるレビュー承認を確認した。
 - 2026/11/29: フェーズ7（`gemini_brief_*.md` へのボリンジャーバンド追記 ＆ 独立ローカル Web チャートビューアー `viewer/` 構築）の要件合意・詳細仕様設計・開発計画および関連資料（`docs/specifications/chart_viewer.md`, `docs/specifications/indicators.md`, `docs/_plan.md`, `docs/requirements/requirements.md`, `docs/README.md`, `docs/design/architecture.md`）を更新（`IndicatorCalculator` への `BB20` 計算一元化・`viewer/` からの片方向・キャッシュ無効再利用による責務分離を反映）。
 - 2026/11/20: フェーズ6 PR #1（`feat/gemini-brief-report`）を実施。`PreScreeningCriteria` へ `max_close` を追加し、`config/screening_gemini.yaml`（東証プライム・20日平均売買代金30億円以上・`max_close: 5000.0`・`formats: ["json", "markdown", "gemini"]`）を新設。`src/presentation/gemini_brief.py` にて先読みバイアスを遮断した多層レジサポ（SMA5/25/75/200 傾き、20/60/250日高安、確定スイング高安、60日価格帯別出来高 POC、直近15営業日 OHLCV、1単元資金、+3%上限目安）、市場環境・33業種モメンタム表、既存監視銘柄同梱、およびローカルコピー配信分離（`LocalCopyBriefDelivery`、未マウント時は警告ログに留めローカル出力保護）を実装し、`src/presentation/presenter.py` と `src/main.py`（`--gemini-brief`, `--brief-copy-dir`, `--watch-symbols`）へ統合。全テスト373件（+4サブテスト）パスを確認。
