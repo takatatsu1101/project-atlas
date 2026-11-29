@@ -773,7 +773,7 @@
         const l2 = fmtOpt(this.timeMaps.bbL2.get(key));
 
         this.mainLegendEl.innerHTML =
-          `<div class="legend-row">${b.time}  O:${Math.round(b.open).toLocaleString()}  H:${Math.round(b.high).toLocaleString()}  L:${Math.round(b.low).toLocaleString()}  C:${Math.round(b.close).toLocaleString()}  出来高:${Number(b.volume).toLocaleString()}</div>` +
+          `<div class="legend-row">${b.time}  始:${Math.round(b.open).toLocaleString()}  高:${Math.round(b.high).toLocaleString()}  安:${Math.round(b.low).toLocaleString()}  終:${Math.round(b.close).toLocaleString()}  出来高:${Number(b.volume).toLocaleString()}</div>` +
           `<div class="legend-row legend-series">` +
           `<span class="legend-item" style="color:#f59e0b">SMA5:${s5}</span>` +
           `<span class="legend-item" style="color:#38bdf8">SMA25:${s25}</span>` +
