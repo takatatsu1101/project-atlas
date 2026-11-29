@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 import requests
 
 from src.common.logger import get_logger
+from src.indicator_calculator.calculator import indicator_calculator
 from src.model.data_models import (
     AnalysisResultModel,
     FinancialModel,
@@ -79,6 +80,22 @@ class MovingAverageMetrics(BaseModel):
     slope_label: str = "N/A"
 
 
+class BollingerBandMetrics(BaseModel):
+    """ボリンジャーバンド（20日・母標準偏差 ddof=0）指標"""
+
+    period: int = 20
+    middle: Optional[float] = None
+    std: Optional[float] = None
+    upper1: Optional[float] = None
+    lower1: Optional[float] = None
+    upper2: Optional[float] = None
+    lower2: Optional[float] = None
+    upper3: Optional[float] = None
+    lower3: Optional[float] = None
+    sigma_pos: Optional[float] = None
+    bandwidth_pct: Optional[float] = None
+
+
 class OhlcvCompactRow(BaseModel):
     """直近15営業日コンパクトOHLCV表の1行"""
 
@@ -104,6 +121,7 @@ class GeminiStockBriefData(BaseModel):
     atr14_pct: Optional[float] = None
     volume_ratio: Optional[float] = None
     ma_metrics: List[MovingAverageMetrics] = Field(default_factory=list)
+    bb20: Optional[BollingerBandMetrics] = None
     high_20d: Optional[float] = None
     low_20d: Optional[float] = None
     high_60d: Optional[float] = None
@@ -810,6 +828,45 @@ def _compute_atr14_fallback(ohlcv_slice: Sequence[OhlcvModel]) -> Optional[float
     return sum(trs) / len(trs) if trs else None
 
 
+def _to_finite_float(val: Any) -> Optional[float]:
+    """bool を除外しつつ有限な数値のみ float へ変換する。"""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f_val = float(val)
+    return f_val if math.isfinite(f_val) else None
+
+
+def _extract_bb20_metrics(raw_bb: Any) -> Optional[BollingerBandMetrics]:
+    """IndicatorSetModel の BB20 辞書から BollingerBandMetrics を安全に抽出する。"""
+    if not isinstance(raw_bb, Mapping):
+        return None
+
+    middle = _to_finite_float(raw_bb.get("middle"))
+    upper1 = _to_finite_float(raw_bb.get("upper1"))
+    lower1 = _to_finite_float(raw_bb.get("lower1"))
+    upper2 = _to_finite_float(raw_bb.get("upper2"))
+    lower2 = _to_finite_float(raw_bb.get("lower2"))
+    upper3 = _to_finite_float(raw_bb.get("upper3"))
+    lower3 = _to_finite_float(raw_bb.get("lower3"))
+
+    if None in (middle, upper1, lower1, upper2, lower2, upper3, lower3):
+        return None
+
+    return BollingerBandMetrics(
+        period=20,
+        middle=middle,
+        std=_to_finite_float(raw_bb.get("std")),
+        upper1=upper1,
+        lower1=lower1,
+        upper2=upper2,
+        lower2=lower2,
+        upper3=upper3,
+        lower3=lower3,
+        sigma_pos=_to_finite_float(raw_bb.get("sigma_pos")),
+        bandwidth_pct=_to_finite_float(raw_bb.get("bandwidth_pct")),
+    )
+
+
 def _extract_financial_detail(
     result: AnalysisResultModel,
     financial_data: Optional[FinancialModel],
@@ -962,6 +1019,19 @@ def build_gemini_stock_brief_data(
             )
         )
 
+    # ボリンジャーバンド(20日): as_of_date 以下スライス済み indicator_sets を優先参照し、未指定・欠損時のみ IndicatorCalculator へフォールバック
+    bb20: Optional[BollingerBandMetrics] = None
+    if sorted_inds and normalize_bar_date(sorted_inds[-1].date) == normalize_bar_date(
+        latest_bar.date
+    ):
+        bb20 = _extract_bb20_metrics(latest_ind.get("BB20"))
+    if bb20 is None and len(eligible_ohlcv) >= 20:
+        bb_series = indicator_calculator.calculate_bollinger_bands(
+            eligible_ohlcv, period=20
+        )
+        if bb_series:
+            bb20 = _extract_bb20_metrics(bb_series[-1])
+
     # 20 / 60 / 250 日 高値・安値
     def _range_hl(bars: Sequence[OhlcvModel]) -> Tuple[Optional[float], Optional[float]]:
         if not bars:
@@ -1035,6 +1105,7 @@ def build_gemini_stock_brief_data(
         atr14_pct=atr14_pct,
         volume_ratio=vol_ratio,
         ma_metrics=ma_metrics,
+        bb20=bb20,
         high_20d=high_20d,
         low_20d=low_20d,
         high_60d=high_60d,
@@ -1295,6 +1366,23 @@ def _render_stock_detail_block(
         f"直近押し安値 `{_fmt_yen(item.swing_low)}` ({sl_date}) | "
         f"直近60日POC `{_fmt_yen(item.poc_60d)}`"
     )
+    bb = item.bb20
+    if bb is not None:
+        sigma_str = _fmt_num(bb.sigma_pos, "+.2f", "σ")
+        bw_str = _fmt_pct(bb.bandwidth_pct, signed=False)
+        lines.append(
+            f"- **ボリンジャーバンド(20日)**: 中心 `{_fmt_yen(bb.middle)}` | "
+            f"±1σ `{_fmt_yen(bb.lower1)} 〜 {_fmt_yen(bb.upper1)}` | "
+            f"±2σ `{_fmt_yen(bb.lower2)} 〜 {_fmt_yen(bb.upper2)}` | "
+            f"±3σ `{_fmt_yen(bb.lower3)} 〜 {_fmt_yen(bb.upper3)}` | "
+            f"現在位置 `{sigma_str}` | バンド幅(±2σ) `{bw_str}`"
+        )
+    else:
+        lines.append(
+            "- **ボリンジャーバンド(20日)**: 中心 `N/A` | "
+            "±1σ `N/A 〜 N/A` | ±2σ `N/A 〜 N/A` | ±3σ `N/A 〜 N/A` | "
+            "現在位置 `N/A` | バンド幅(±2σ) `N/A`"
+        )
 
     if r.reasons:
         lines.append(f"- **判定根拠**: {' / '.join(r.reasons)}")

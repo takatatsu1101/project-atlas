@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import requests
 
+from src.indicator_calculator.calculator import IndicatorCalculator
 from src.model.data_models import (
     AnalysisResultModel,
     BenchmarkMetricsModel,
@@ -380,6 +381,261 @@ class TestGeminiBrief(unittest.TestCase):
             )
             self.assertTrue(exported["gemini"].exists())
             self.assertTrue(exported["gemini_latest"].exists())
+
+    def test_bollinger_bands_from_indicator_sets_and_fallback(self):
+        """indicator_sets 参照・フォールバック算出の一致と推奨/監視双方への出力を検証する"""
+        as_of = date(2026, 8, 28)
+        bars = _make_ohlcv_series("7203.T", as_of - timedelta(days=29), 30, base_close=2000.0)
+        watch_bars = _make_ohlcv_series("9984.T", as_of - timedelta(days=29), 30, base_close=3000.0)
+
+        calc = IndicatorCalculator()
+        ind_sets = calc.calculate_indicators(bars, use_cache=False)
+
+        cand_res = AnalysisResultModel(
+            rank=1,
+            symbol="7203.T",
+            company_name="トヨタ自動車",
+            market="プライム",
+            sector="輸送用機器",
+            date=as_of,
+            total_score=80.0,
+            strategy_type="pullback",
+            key_levels={"close": bars[-1].close},
+        )
+        watch_res = AnalysisResultModel(
+            rank=0,
+            symbol="9984.T",
+            company_name="ソフトバンクG",
+            market="プライム",
+            sector="情報・通信業",
+            date=as_of,
+            total_score=60.0,
+            strategy_type="watch",
+            key_levels={"close": watch_bars[-1].close},
+        )
+
+        brief_from_ind = build_gemini_stock_brief_data(
+            cand_res, bars, indicator_sets=ind_sets, as_of_date=as_of
+        )
+        brief_fallback = build_gemini_stock_brief_data(
+            cand_res, bars, indicator_sets=None, as_of_date=as_of
+        )
+        self.assertIsNotNone(brief_from_ind.bb20)
+        self.assertIsNotNone(brief_fallback.bb20)
+        self.assertAlmostEqual(brief_from_ind.bb20.middle, brief_fallback.bb20.middle, places=10)
+        self.assertAlmostEqual(brief_from_ind.bb20.upper2, brief_fallback.bb20.upper2, places=10)
+        self.assertAlmostEqual(brief_from_ind.bb20.lower2, brief_fallback.bb20.lower2, places=10)
+        self.assertAlmostEqual(brief_from_ind.bb20.sigma_pos, brief_fallback.bb20.sigma_pos, places=10)
+        self.assertAlmostEqual(
+            brief_from_ind.bb20.bandwidth_pct, brief_fallback.bb20.bandwidth_pct, places=10
+        )
+
+        # indicator_sets に明示 BB20 が渡された場合は再計算せず優先参照する
+        custom_inds = [
+            IndicatorSetModel(
+                symbol="7203.T",
+                date=b.date,
+                indicators={
+                    "BB20": {
+                        "middle": 2140.0,
+                        "std": 60.0,
+                        "upper1": 2200.0,
+                        "lower1": 2080.0,
+                        "upper2": 2260.0,
+                        "lower2": 2020.0,
+                        "upper3": 2320.0,
+                        "lower3": 1960.0,
+                        "sigma_pos": 1.07,
+                        "bandwidth_pct": 11.21,
+                    }
+                },
+            )
+            for b in bars
+        ]
+        brief_custom = build_gemini_stock_brief_data(
+            cand_res, bars, indicator_sets=custom_inds, as_of_date=as_of
+        )
+        self.assertEqual(brief_custom.bb20.middle, 2140.0)
+        self.assertEqual(brief_custom.bb20.sigma_pos, 1.07)
+
+        watch_brief = build_gemini_stock_brief_data(
+            watch_res, watch_bars, as_of_date=as_of, is_watch_symbol=True
+        )
+        md = render_gemini_brief_markdown(
+            candidate_items=[brief_custom],
+            watch_items=[watch_brief],
+            as_of_date=as_of,
+        )
+        self.assertEqual(md.count("- **ボリンジャーバンド(20日)**:"), 2)
+        self.assertIn(
+            "- **ボリンジャーバンド(20日)**: 中心 `2,140円` | ±1σ `2,080円 〜 2,200円` | "
+            "±2σ `2,020円 〜 2,260円` | ±3σ `1,960円 〜 2,320円` | "
+            "現在位置 `+1.07σ` | バンド幅(±2σ) `11.21%`",
+            md,
+        )
+        lines = md.splitlines()
+        struct_indices = [i for i, ln in enumerate(lines) if ln.startswith("- **構造節目**:")]
+        self.assertEqual(len(struct_indices), 2)
+        for idx in struct_indices:
+            self.assertTrue(lines[idx + 1].startswith("- **ボリンジャーバンド(20日)**:"))
+
+    def test_bollinger_bands_as_of_date_isolation(self):
+        """未来バー・未来 IndicatorSetModel が混入しても as_of_date 以前の値のみ使う"""
+        as_of = date(2026, 8, 28)
+        bars = _make_ohlcv_series("7203.T", as_of - timedelta(days=29), 35, base_close=2000.0)
+        for fb in bars[-5:]:
+            fb.close = 99999.0
+            fb.high = 99999.0
+
+        res = AnalysisResultModel(
+            rank=1,
+            symbol="7203.T",
+            company_name="トヨタ自動車",
+            date=as_of,
+            total_score=75.0,
+            strategy_type="pullback",
+            key_levels={"close": [b for b in bars if b.date == as_of][0].close},
+        )
+
+        # 未来日を含む indicator_sets（as_of 時点は既知値、未来日は汚染値）
+        eligible = [b for b in bars if b.date <= as_of]
+        inds = IndicatorCalculator().calculate_indicators(eligible, use_cache=False)
+        for fb in bars[-5:]:
+            inds.append(
+                IndicatorSetModel(
+                    symbol="7203.T",
+                    date=fb.date,
+                    indicators={
+                        "BB20": {
+                            "middle": 99999.0,
+                            "std": 100.0,
+                            "upper1": 100099.0,
+                            "lower1": 99899.0,
+                            "upper2": 100199.0,
+                            "lower2": 99799.0,
+                            "upper3": 100299.0,
+                            "lower3": 99699.0,
+                            "sigma_pos": 9.99,
+                            "bandwidth_pct": 50.0,
+                        }
+                    },
+                )
+            )
+
+        brief_with_ind = build_gemini_stock_brief_data(
+            res, bars, indicator_sets=inds, as_of_date=as_of
+        )
+        brief_no_ind = build_gemini_stock_brief_data(
+            res, bars, indicator_sets=None, as_of_date=as_of
+        )
+        self.assertLess(brief_with_ind.bb20.middle, 3000.0)
+        self.assertLess(brief_no_ind.bb20.middle, 3000.0)
+        self.assertAlmostEqual(brief_with_ind.bb20.middle, brief_no_ind.bb20.middle, places=10)
+
+    def test_bollinger_bands_edge_cases_short_and_zero_variance(self):
+        """20本未満データ・ゼロ分散時の安全な N/A / 0.00% ハンドリングを検証する"""
+        as_of = date(2026, 8, 28)
+
+        # 19本データ -> bb20 is None -> 全 N/A 行
+        bars_19 = _make_ohlcv_series("7203.T", as_of - timedelta(days=18), 19, base_close=1500.0)
+        res_19 = AnalysisResultModel(
+            rank=1,
+            symbol="7203.T",
+            company_name="短期銘柄",
+            date=as_of,
+            total_score=65.0,
+            strategy_type="watch",
+            key_levels={"close": bars_19[-1].close},
+        )
+        brief_19 = build_gemini_stock_brief_data(res_19, bars_19, as_of_date=as_of)
+        self.assertIsNone(brief_19.bb20)
+
+        # 25本・終値同一 -> sigma_pos=None, bandwidth_pct=0.0
+        flat_bars = [
+            OhlcvModel(
+                symbol="8306.T",
+                date=as_of - timedelta(days=24 - i),
+                open=1000.0,
+                high=1005.0,
+                low=995.0,
+                close=1000.0,
+                volume=100_000,
+            )
+            for i in range(25)
+        ]
+        res_flat = AnalysisResultModel(
+            rank=2,
+            symbol="8306.T",
+            company_name="横ばい銘柄",
+            date=as_of,
+            total_score=60.0,
+            strategy_type="watch",
+            key_levels={"close": 1000.0},
+        )
+        brief_flat = build_gemini_stock_brief_data(res_flat, flat_bars, as_of_date=as_of)
+        self.assertIsNotNone(brief_flat.bb20)
+        self.assertEqual(brief_flat.bb20.middle, 1000.0)
+        self.assertIsNone(brief_flat.bb20.sigma_pos)
+        self.assertEqual(brief_flat.bb20.bandwidth_pct, 0.0)
+
+        md = render_gemini_brief_markdown(
+            candidate_items=[brief_19, brief_flat],
+            watch_items=[],
+            as_of_date=as_of,
+        )
+        self.assertIn(
+            "- **ボリンジャーバンド(20日)**: 中心 `N/A` | ±1σ `N/A 〜 N/A` | "
+            "±2σ `N/A 〜 N/A` | ±3σ `N/A 〜 N/A` | 現在位置 `N/A` | バンド幅(±2σ) `N/A`",
+            md,
+        )
+        self.assertIn(
+            "- **ボリンジャーバンド(20日)**: 中心 `1,000円` | ±1σ `1,000円 〜 1,000円` | "
+            "±2σ `1,000円 〜 1,000円` | ±3σ `1,000円 〜 1,000円` | 現在位置 `N/A` | バンド幅(±2σ) `0.00%`",
+            md,
+        )
+
+        # indicator_sets 内の BB20 に NaN / inf / bool 等が混入しても安全に除外してフォールバック算出する
+        corrupt_inds = [
+            IndicatorSetModel(
+                symbol="7203.T",
+                date=b.date,
+                indicators={
+                    "BB20": {
+                        "middle": True,
+                        "upper1": float("nan"),
+                        "lower1": float("inf"),
+                        "upper2": 1100.0,
+                        "lower2": 900.0,
+                        "upper3": 1200.0,
+                        "lower3": 800.0,
+                    }
+                },
+            )
+            for b in flat_bars
+        ]
+        brief_corrupt_ind = build_gemini_stock_brief_data(
+            res_flat, flat_bars, indicator_sets=corrupt_inds, as_of_date=as_of
+        )
+        self.assertIsNotNone(brief_corrupt_ind.bb20)
+        self.assertEqual(brief_corrupt_ind.bb20.middle, 1000.0)
+        self.assertIsNone(brief_corrupt_ind.bb20.sigma_pos)
+
+        # data_missing=True の銘柄ブロックにはボリンジャーバンド行を出力しない
+        missing_res = AnalysisResultModel(
+            rank=3,
+            symbol="9999.T",
+            company_name="欠損銘柄",
+            date=as_of,
+            total_score=0.0,
+            strategy_type="watch",
+        )
+        missing_brief = build_gemini_stock_brief_data(missing_res, [], as_of_date=as_of)
+        md_missing = render_gemini_brief_markdown(
+            candidate_items=[missing_brief],
+            watch_items=[],
+            as_of_date=as_of,
+        )
+        self.assertNotIn("ボリンジャーバンド(20日)", md_missing)
 
 
 def _make_mock_response(
