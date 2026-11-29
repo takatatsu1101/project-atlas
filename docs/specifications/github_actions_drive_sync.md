@@ -12,7 +12,7 @@
 
 ```mermaid
 flowchart LR
-    GHA["GitHub Actions (平日 JST 16:30 / 手動)"] --> Cache["actions/cache (data/price, financial, master)"]
+    GHA["GitHub Actions (平日 JST 19:00 / 手動)"] --> Cache["actions/cache (data/price, financial, master)"]
     Cache --> Main["src.main (--config config/screening_gemini.yaml)"]
     Vars["GitHub Variables (WATCH_SYMBOLS)"] --> Main
     Main --> Brief["output/gemini_brief_*.md / latest"]
@@ -47,7 +47,7 @@ flowchart LR
 
 ### 2.3 ワークフロー実行・監視銘柄（`watch_symbols`）・CLI オプション
 - **実行スケジュール**:
-  - `schedule`: `cron: '30 7 * * 1-5'`（平日 JST 16:30 頃＝東証 15:30 大引けおよびデータ反映後）
+  - `schedule`: `cron: '0 10 * * 1-5'`（平日 JST 19:00 頃＝東証大引け・Yahoo Finance 当日足反映後）
   - `workflow_dispatch`: 任意のタイミングで手動実行可能。以下の入力をサポートする:
     - `watch_symbols`: 継続監視する銘柄コード（空白・カンマ・読点区切り対応）
     - `as_of_date`: 分析基準日 `YYYY-MM-DD`（空欄時は直近完了営業日）
