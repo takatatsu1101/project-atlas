@@ -13,10 +13,10 @@
       text: "#9aa6b2",
       grid: "rgba(48, 54, 61, 0.45)",
       border: "#2d3643",
-      up: "#2ea043",
-      down: "#f85149",
-      volUp: "rgba(46, 160, 67, 0.35)",
-      volDown: "rgba(248, 81, 73, 0.35)",
+      up: "#ef4444",
+      down: "#3b82f6",
+      volUp: "rgba(239, 68, 68, 0.40)",
+      volDown: "rgba(59, 130, 246, 0.40)",
       crosshair: "#6e7781",
     },
     light: {
@@ -24,13 +24,15 @@
       text: "#57606a",
       grid: "rgba(208, 215, 222, 0.65)",
       border: "#d8dee6",
-      up: "#1a7f37",
-      down: "#cf222e",
-      volUp: "rgba(26, 127, 55, 0.28)",
-      volDown: "rgba(207, 34, 46, 0.28)",
+      up: "#dc2626",
+      down: "#2563eb",
+      volUp: "rgba(220, 38, 38, 0.30)",
+      volDown: "rgba(37, 99, 235, 0.30)",
       crosshair: "#768390",
     },
   };
+
+  const RIGHT_PADDING_BARS = 12;
 
   function buildBaseChartOptions(container, themeName, showTimeScale) {
     const t = THEMES[themeName] || THEMES.dark;
@@ -61,7 +63,7 @@
         borderColor: t.border,
         visible: showTimeScale,
         timeVisible: false,
-        rightOffset: 6,
+        rightOffset: RIGHT_PADDING_BARS,
       },
       localization: {
         dateFormat: "yyyy-MM-dd",
@@ -107,6 +109,10 @@
         rsi: new Map(),
         macd: new Map(),
         bar: new Map(),
+        sma5: new Map(),
+        sma25: new Map(),
+        sma75: new Map(),
+        sma200: new Map(),
         bbMid: new Map(),
         bbU2: new Map(),
         bbL2: new Map(),
@@ -146,35 +152,31 @@
         scaleMargins: { top: 0.82, bottom: 0 },
       });
 
-      // SMA 系列
+      // SMA 系列（チャート右端のタイトルタグによる最新足被りを防ぐため title を設定しない）
       this.smaSeries = {
         sma5: this.mainChart.addLineSeries({
           color: "#f59e0b",
           lineWidth: 1,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "SMA5",
         }),
         sma25: this.mainChart.addLineSeries({
           color: "#38bdf8",
           lineWidth: 1.5,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "SMA25",
         }),
         sma75: this.mainChart.addLineSeries({
           color: "#a855f7",
           lineWidth: 1.5,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "SMA75",
         }),
         sma200: this.mainChart.addLineSeries({
           color: "#ec4899",
           lineWidth: 2,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "SMA200",
         }),
       };
 
@@ -186,7 +188,6 @@
           lineStyle: LineStyle.Dotted,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "+3σ",
         }),
         upper2: this.mainChart.addLineSeries({
           color: "rgba(251, 146, 60, 0.9)",
@@ -194,7 +195,6 @@
           lineStyle: LineStyle.Solid,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "+2σ",
         }),
         upper1: this.mainChart.addLineSeries({
           color: "rgba(96, 165, 250, 0.65)",
@@ -202,7 +202,6 @@
           lineStyle: LineStyle.Dashed,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "+1σ",
         }),
         middle: this.mainChart.addLineSeries({
           color: "rgba(148, 163, 184, 0.95)",
@@ -210,7 +209,6 @@
           lineStyle: LineStyle.Dashed,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "BB中心",
         }),
         lower1: this.mainChart.addLineSeries({
           color: "rgba(96, 165, 250, 0.65)",
@@ -218,7 +216,6 @@
           lineStyle: LineStyle.Dashed,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "-1σ",
         }),
         lower2: this.mainChart.addLineSeries({
           color: "rgba(52, 211, 153, 0.9)",
@@ -226,7 +223,6 @@
           lineStyle: LineStyle.Solid,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "-2σ",
         }),
         lower3: this.mainChart.addLineSeries({
           color: "rgba(45, 212, 191, 0.72)",
@@ -234,7 +230,6 @@
           lineStyle: LineStyle.Dotted,
           priceLineVisible: false,
           lastValueVisible: false,
-          title: "-3σ",
         }),
       };
 
@@ -247,7 +242,6 @@
         color: "#60a5fa",
         lineWidth: 1.5,
         priceLineVisible: false,
-        title: "RSI14",
       });
       this.rsiSeries.createPriceLine({
         price: 70,
@@ -255,7 +249,7 @@
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
-        title: "70",
+        title: "",
       });
       this.rsiSeries.createPriceLine({
         price: 30,
@@ -263,7 +257,7 @@
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
-        title: "30",
+        title: "",
       });
 
       // MACD サブペイン
@@ -279,13 +273,11 @@
         color: "#38bdf8",
         lineWidth: 1.5,
         priceLineVisible: false,
-        title: "MACD",
       });
       this.macdSignalSeries = this.macdChart.addLineSeries({
         color: "#f59e0b",
         lineWidth: 1.5,
         priceLineVisible: false,
-        title: "Signal",
       });
 
       this._bindSyncEvents();
@@ -523,6 +515,10 @@
       this.timeMaps.rsi.clear();
       this.timeMaps.macd.clear();
       this.timeMaps.bar.clear();
+      this.timeMaps.sma5.clear();
+      this.timeMaps.sma25.clear();
+      this.timeMaps.sma75.clear();
+      this.timeMaps.sma200.clear();
       this.timeMaps.bbMid.clear();
       this.timeMaps.bbU2.clear();
       this.timeMaps.bbL2.clear();
@@ -531,6 +527,10 @@
         this.timeMaps.close.set(b.time, b.close);
         this.timeMaps.bar.set(b.time, b);
       }
+      for (const pt of inds.sma5 || []) this.timeMaps.sma5.set(pt.time, pt.value);
+      for (const pt of inds.sma25 || []) this.timeMaps.sma25.set(pt.time, pt.value);
+      for (const pt of inds.sma75 || []) this.timeMaps.sma75.set(pt.time, pt.value);
+      for (const pt of inds.sma200 || []) this.timeMaps.sma200.set(pt.time, pt.value);
       for (const pt of inds.rsi14 || []) {
         this.timeMaps.rsi.set(pt.time, pt.value);
       }
@@ -654,7 +654,7 @@
             position: "aboveBar",
             color: "#fbbf24",
             shape: "arrowDown",
-            text: `基準日 ${this.currentPayload.as_of_date || markerTime}`,
+            text: "基準日",
           },
         ]);
       } else {
@@ -708,32 +708,44 @@
       const bars = (this.currentPayload && this.currentPayload.bars) || [];
       if (!bars.length) return;
 
+      const lastIdx = bars.length - 1;
+      let logicalFrom = 0;
+
       if (this.rangeKey === "ALL") {
-        this.mainChart.timeScale().fitContent();
-        this.rsiChart.timeScale().fitContent();
-        this.macdChart.timeScale().fitContent();
-        requestAnimationFrame(() => this.updateAsOfVerticalLines());
-        return;
+        logicalFrom = -2;
+      } else {
+        const monthsMap = { "3M": 3, "6M": 6, "1Y": 12, "2Y": 24 };
+        const months = monthsMap[this.rangeKey] || 12;
+
+        const lastTime = bars[lastIdx].time;
+        const toDate = new Date(`${lastTime}T00:00:00Z`);
+        const fromDate = new Date(toDate);
+        fromDate.setUTCMonth(fromDate.getUTCMonth() - months);
+        const fromStr = fromDate.toISOString().slice(0, 10);
+
+        let foundIdx = bars.findIndex((b) => b.time >= fromStr);
+        if (foundIdx < 0) foundIdx = 0;
+        logicalFrom = Math.max(0, foundIdx);
       }
 
-      const monthsMap = { "3M": 3, "6M": 6, "1Y": 12, "2Y": 24 };
-      const months = monthsMap[this.rangeKey] || 12;
+      const targetRange = {
+        from: logicalFrom,
+        to: lastIdx + RIGHT_PADDING_BARS,
+      };
 
-      const lastTime = bars[bars.length - 1].time;
-      const toDate = new Date(`${lastTime}T00:00:00Z`);
-      const fromDate = new Date(toDate);
-      fromDate.setUTCMonth(fromDate.getUTCMonth() - months);
-      const fromStr = fromDate.toISOString().slice(0, 10);
-      const firstTime = bars[0].time;
-      const effectiveFrom = fromStr < firstTime ? firstTime : fromStr;
-
+      this.isSyncingRange = true;
       try {
-        this.mainChart.timeScale().setVisibleRange({
-          from: effectiveFrom,
-          to: lastTime,
-        });
+        this.mainChart.timeScale().setVisibleLogicalRange(targetRange);
+        if (this.toggles.rsi) {
+          this.rsiChart.timeScale().setVisibleLogicalRange(targetRange);
+        }
+        if (this.toggles.macd) {
+          this.macdChart.timeScale().setVisibleLogicalRange(targetRange);
+        }
       } catch (_err) {
         this.mainChart.timeScale().fitContent();
+      } finally {
+        this.isSyncingRange = false;
       }
       requestAnimationFrame(() => this.updateAsOfVerticalLines());
     }
@@ -748,15 +760,29 @@
 
       const b = this.timeMaps.bar.get(key);
       if (b && this.mainLegendEl) {
-        const mid = this.timeMaps.bbMid.get(key);
-        const u2 = this.timeMaps.bbU2.get(key);
-        const l2 = this.timeMaps.bbL2.get(key);
-        const bbText =
-          mid !== undefined && u2 !== undefined && l2 !== undefined
-            ? ` | BB中心 ${Math.round(mid).toLocaleString()} (±2σ ${Math.round(l2).toLocaleString()}〜${Math.round(u2).toLocaleString()})`
-            : "";
-        this.mainLegendEl.textContent =
-          `${b.time}  O:${Math.round(b.open).toLocaleString()}  H:${Math.round(b.high).toLocaleString()}  L:${Math.round(b.low).toLocaleString()}  C:${Math.round(b.close).toLocaleString()}  出来高:${Number(b.volume).toLocaleString()}${bbText}`;
+        const fmtOpt = (val) =>
+          typeof val === "number" && Number.isFinite(val)
+            ? Math.round(val).toLocaleString()
+            : "-";
+        const s5 = fmtOpt(this.timeMaps.sma5.get(key));
+        const s25 = fmtOpt(this.timeMaps.sma25.get(key));
+        const s75 = fmtOpt(this.timeMaps.sma75.get(key));
+        const s200 = fmtOpt(this.timeMaps.sma200.get(key));
+        const mid = fmtOpt(this.timeMaps.bbMid.get(key));
+        const u2 = fmtOpt(this.timeMaps.bbU2.get(key));
+        const l2 = fmtOpt(this.timeMaps.bbL2.get(key));
+
+        this.mainLegendEl.innerHTML =
+          `<div class="legend-row">${b.time}  始:${Math.round(b.open).toLocaleString()}  高:${Math.round(b.high).toLocaleString()}  安:${Math.round(b.low).toLocaleString()}  終:${Math.round(b.close).toLocaleString()}  出来高:${Number(b.volume).toLocaleString()}</div>` +
+          `<div class="legend-row legend-series">` +
+          `<span class="legend-item" style="color:#f59e0b">SMA5:${s5}</span>` +
+          `<span class="legend-item" style="color:#38bdf8">SMA25:${s25}</span>` +
+          `<span class="legend-item" style="color:#a855f7">SMA75:${s75}</span>` +
+          `<span class="legend-item" style="color:#ec4899">SMA200:${s200}</span>` +
+          `<span class="legend-item" style="color:#94a3b8">BB中心:${mid}</span>` +
+          `<span class="legend-item" style="color:#fb923c">+2σ:${u2}</span>` +
+          `<span class="legend-item" style="color:#34d399">-2σ:${l2}</span>` +
+          `</div>`;
       }
 
       if (this.rsiLegendEl) {
