@@ -1010,6 +1010,297 @@ class TestStrategyScoreCalculator(unittest.TestCase):
             res_nan_score.sub_scores["fundamental_score"], expected_partial, places=4
         )
 
+    def _build_bars(
+        self,
+        closes: list[float],
+        opens: list[float] | None = None,
+        volumes: list[int] | None = None,
+        high_pad: float = 10.0,
+        low_pad: float = 10.0,
+        end_date: date | None = None,
+    ) -> list[OhlcvModel]:
+        from datetime import timedelta
+
+        n = len(closes)
+        last_dt = end_date or self.target_date
+        start_dt = last_dt - timedelta(days=n - 1)
+        bars: list[OhlcvModel] = []
+        for idx in range(n):
+            c = closes[idx]
+            o = opens[idx] if opens is not None else c
+            v = volumes[idx] if volumes is not None else 1_000_000
+            bars.append(
+                OhlcvModel(
+                    symbol=self.symbol,
+                    date=start_dt + timedelta(days=idx),
+                    open=o,
+                    high=max(o, c) + high_pad,
+                    low=min(o, c) - low_pad,
+                    close=c,
+                    volume=v,
+                )
+            )
+        return bars
+
+    def test_new_guards_atr_selling_pressure_stall_upside_and_weak_sector(self):
+        """ATR軽微減点・売り圧力(exclude/penalty)・当日陰線出来高増・高値圏失速・pullback上値余地・下位業種(地合い別)を検証"""
+        from src.model.data_models import SectorMetricsModel
+
+        base_tech = {
+            "M001_MAAlignmentScore": 80.0,
+            "T001_TrendStrengthScore": 80.0,
+            "P001_PullbackScore": 75.0,
+            "P002_BreakoutScore": 70.0,
+            "O001_MomentumScore": 70.0,
+            "V001_VolumeScore": 70.0,
+            "R001_VolatilityScore": 70.0,
+        }
+        fs = self._build_feature_set(base_tech)
+        plain_res = self.calculator.calculate([fs], [])[0]
+
+        # 1. ATR 3.5〜4.5% 軽微減点（1,000円以上）
+        atr_cfg = StrategyScoreConfig(
+            atr_elevated_price_floor=1000.0,
+            atr_elevated_min_pct=3.5,
+            atr_elevated_max_pct=4.5,
+            atr_elevated_penalty=4.0,
+        )
+        atr_ind = IndicatorSetModel(
+            symbol=self.symbol,
+            date=self.target_date,
+            indicators={"ATR14": 80.0},  # 80 / 2000 = 4.0%
+        )
+        atr_bar = self._build_bars([2000.0])
+        atr_res = StrategyScoreCalculator(atr_cfg).calculate([fs], [], ohlcv_data=atr_bar, indicator_sets=[atr_ind])[0]
+        self.assertAlmostEqual(atr_res.sub_scores["penalty_score"], 4.0, places=4)
+
+        # 2. 直近5営業日売り圧力（exclude と penalty 切替）＋当日陰線出来高増
+        closes = [2000.0] * 30
+        closes[-3] = 1920.0  # 前日比 -4.0%
+        closes[-2] = 1940.0
+        closes[-1] = 1930.0
+        opens = list(closes)
+        opens[-1] = 1950.0  # 当日陰線
+        vols = [1_000_000] * 30
+        vols[-3] = 1_500_000  # 1.5x
+        vols[-1] = 1_300_000  # 1.3x
+        sp_bars = self._build_bars(closes, opens=opens, volumes=vols)
+
+        sp_exc_cfg = StrategyScoreConfig(
+            selling_pressure_lookback_days=5,
+            selling_pressure_drop_pct=-3.0,
+            selling_pressure_volume_ratio=1.2,
+            selling_pressure_mode="exclude",
+            today_bearish_volume_ratio=1.2,
+            today_bearish_volume_penalty=8.0,
+        )
+        sp_exc_res = StrategyScoreCalculator(sp_exc_cfg).calculate([fs], [], ohlcv_data=sp_bars)[0]
+        self.assertTrue(any(r.startswith("売り圧力(") for r in sp_exc_res.metadata["hard_exclusion_reasons"]))
+        self.assertAlmostEqual(sp_exc_res.sub_scores["penalty_score"], 8.0, places=4)
+
+        sp_pen_cfg = sp_exc_cfg.model_copy(
+            update={"selling_pressure_mode": "penalty", "selling_pressure_penalty": 20.0}
+        )
+        sp_pen_res = StrategyScoreCalculator(sp_pen_cfg).calculate([fs], [], ohlcv_data=sp_bars)[0]
+        self.assertEqual(sp_pen_res.metadata["hard_exclusion_reasons"], [])
+        self.assertAlmostEqual(sp_pen_res.sub_scores["penalty_score"], 28.0, places=4)
+
+        # 3. 高値圏失速（60日安値比 +25% かつ SMA25傾き -0.5%）
+        stall_bars = self._build_bars([1600.0] + [2000.0] * 29)
+        stall_inds = [
+            IndicatorSetModel(
+                symbol=self.symbol,
+                date=bar.date,
+                indicators={"SMA25": 2020.0 if idx < 25 else 2000.0},
+            )
+            for idx, bar in enumerate(stall_bars)
+        ]
+        stall_cfg = StrategyScoreConfig(
+            high_zone_stall_gain_pct=20.0,
+            high_zone_stall_max_sma25_slope_pct=0.0,
+            high_zone_stall_mode="penalty",
+            high_zone_stall_penalty=15.0,
+        )
+        stall_res = StrategyScoreCalculator(stall_cfg).calculate([fs], [], ohlcv_data=stall_bars, indicator_sets=stall_inds)[0]
+        self.assertTrue(stall_res.metadata["guard_metrics"]["high_zone_stall"])
+        self.assertAlmostEqual(stall_res.sub_scores["penalty_score"], 15.0, places=4)
+
+        # 4. pullback 上値余地不足（breakout スコアには非適用）
+        upside_bars = self._build_bars([2000.0] * 20, high_pad=20.0)  # 高値2020 -> +1.0%
+        upside_cfg = StrategyScoreConfig(
+            pullback_min_upside_pct=4.5,
+            pullback_low_upside_penalty=12.0,
+        )
+        upside_res = StrategyScoreCalculator(upside_cfg).calculate([fs], [], ohlcv_data=upside_bars)[0]
+        self.assertAlmostEqual(
+            upside_res.sub_scores["pullback_strategy_score"],
+            plain_res.sub_scores["pullback_strategy_score"] - 12.0,
+            places=4,
+        )
+        self.assertAlmostEqual(
+            upside_res.sub_scores["breakout_strategy_score"],
+            plain_res.sub_scores["breakout_strategy_score"],
+            places=4,
+        )
+
+        # 5. 下位業種ガード: neutral では除外、bearish では軽微減点のみ
+        ws_cfg = StrategyScoreConfig(
+            weak_sector_momentum_threshold=30.0,
+            weak_sector_above_sma25_threshold=0.25,
+            weak_sector_mode="exclude",
+            weak_sector_penalty=15.0,
+            weak_sector_bearish_penalty=3.0,
+        )
+        sec_weak = SectorMetricsModel(
+            sector_33="医薬品",
+            member_count=10,
+            is_sufficient=True,
+            avg_return_20d=-2.0,
+            above_sma25_ratio=0.10,
+            sector_momentum_score=16.0,
+        )
+        neutral_ctx = MarketContextModel(
+            as_of_date=self.target_date,
+            is_active=True,
+            universe_size=50,
+            regime="neutral",
+            sector_metrics={"医薬品": sec_weak},
+            symbol_metrics={
+                self.symbol: SymbolMarketMetricsModel(
+                    symbol=self.symbol,
+                    bar_date=self.target_date,
+                    sector_33="医薬品",
+                    sector_momentum_score=16.0,
+                )
+            },
+        )
+        ws_neutral = StrategyScoreCalculator(ws_cfg).calculate([fs], [], market_context=neutral_ctx)[0]
+        self.assertIn("下位業種(医薬品:16.0)", ws_neutral.metadata["hard_exclusion_reasons"])
+
+        bear_ctx = neutral_ctx.model_copy(update={"regime": "bearish"})
+        ws_bear = StrategyScoreCalculator(ws_cfg).calculate([fs], [], market_context=bear_ctx)[0]
+        self.assertEqual(ws_bear.metadata["hard_exclusion_reasons"], [])
+        self.assertAlmostEqual(ws_bear.sub_scores["penalty_score"], 3.0, places=4)
+
+    def test_breakout_consistency_guard_blocks_ana_pattern_and_reason_consistent(self):
+        """2日続落・当日下落陰線・薄商いでは breakout 採用を抑止し、watch 理由文言に矛盾が出ないことを検証"""
+        fs = self._build_feature_set(
+            {
+                "M001_MAAlignmentScore": 88.0,
+                "T001_TrendStrengthScore": 88.0,
+                "P001_PullbackScore": 54.0,  # < 55
+                "P002_BreakoutScore": 60.0,  # >= 55
+                "O001_MomentumScore": 85.0,
+                "V001_VolumeScore": 55.0,
+                "R001_VolatilityScore": 65.0,
+            }
+        )
+        closes = [3500.0] * 28 + [3480.0, 3455.0]  # 2日続落
+        opens = [3500.0] * 28 + [3490.0, 3470.0]   # 当日陰線
+        vols = [4_000_000] * 29 + [2_200_000]      # 0.55x
+        bars = self._build_bars(closes, opens=opens, volumes=vols)
+
+        cfg = StrategyScoreConfig(
+            breakout_block_consecutive_down_days=2,
+            breakout_block_bearish_down_day=True,
+            breakout_min_volume_ratio=0.8,
+        )
+        res = StrategyScoreCalculator(cfg).calculate([fs], [], ohlcv_data=bars)[0]
+        self.assertEqual(res.strategy_type, "watch")
+        self.assertLessEqual(res.total_score, cfg.watch_score_cap)
+        self.assertTrue(any("2日続落" in b for b in res.metadata["breakout_blocked_reasons"]))
+        self.assertTrue(any("当日下落陰線" in b for b in res.metadata["breakout_blocked_reasons"]))
+        self.assertTrue(any("出来高不足" in b for b in res.metadata["breakout_blocked_reasons"]))
+        self.assertTrue(any("ブレイクアウト整合性ガード抑止" in r for r in res.reasons))
+        self.assertFalse(any("エントリー基準" in r for r in res.reasons))
+
+    def test_guard_edge_cases_validation_no_double_penalty_lookahead_and_reason(self):
+        """モード検証・当日売り圧力二重減点防止・未来日非参照・押し目基準未達+breakout抑止文言を検証"""
+        from datetime import timedelta
+        from pydantic import ValidationError
+
+        # 1. 不正な mode 文字列は ValidationError
+        with self.assertRaises(ValidationError):
+            StrategyScoreConfig(selling_pressure_mode="exlude")  # type: ignore[arg-type]
+
+        # 2. 当日バーが急落陰線+出来高急増のとき、penalty モードでも二重減点しない
+        closes = [2000.0] * 29 + [1900.0]  # 当日 -5.0%
+        opens = [2000.0] * 29 + [1980.0]   # 当日陰線
+        vols = [1_000_000] * 29 + [1_500_000]  # 1.5x
+        bars_today_hit = self._build_bars(closes, opens=opens, volumes=vols)
+        fs = self._build_feature_set(
+            {
+                "M001_MAAlignmentScore": 80.0,
+                "T001_TrendStrengthScore": 80.0,
+                "P001_PullbackScore": 70.0,
+                "P002_BreakoutScore": 70.0,
+                "O001_MomentumScore": 70.0,
+                "V001_VolumeScore": 70.0,
+                "R001_VolatilityScore": 70.0,
+            }
+        )
+        cfg_pen = StrategyScoreConfig(
+            selling_pressure_lookback_days=5,
+            selling_pressure_drop_pct=-3.0,
+            selling_pressure_volume_ratio=1.2,
+            selling_pressure_mode="penalty",
+            selling_pressure_penalty=20.0,
+            today_bearish_volume_ratio=1.2,
+            today_bearish_volume_penalty=8.0,
+        )
+        res_pen = StrategyScoreCalculator(cfg_pen).calculate([fs], [], ohlcv_data=bars_today_hit)[0]
+        self.assertAlmostEqual(res_pen.sub_scores["penalty_score"], 20.0, places=4)
+
+        # 3. fs_date より未来日に急落大陰線・出来高急増を混入しても結果が変わらない（先読み防止）
+        future_bars = list(self._build_bars([2000.0] * 30)) + [
+            OhlcvModel(
+                symbol=self.symbol,
+                date=self.target_date + timedelta(days=1),
+                open=2000.0,
+                high=2005.0,
+                low=1800.0,
+                close=1800.0,
+                volume=5_000_000,
+            )
+        ]
+        cfg_exc = StrategyScoreConfig(
+            selling_pressure_lookback_days=5,
+            selling_pressure_drop_pct=-3.0,
+            selling_pressure_volume_ratio=1.2,
+            selling_pressure_mode="exclude",
+        )
+        res_clean = StrategyScoreCalculator(cfg_exc).calculate([fs], [], ohlcv_data=future_bars[:-1])[0]
+        res_with_future = StrategyScoreCalculator(cfg_exc).calculate([fs], [], ohlcv_data=future_bars)[0]
+        self.assertEqual(res_clean.metadata["hard_exclusion_reasons"], [])
+        self.assertEqual(res_with_future.metadata["hard_exclusion_reasons"], [])
+        self.assertAlmostEqual(res_clean.total_score, res_with_future.total_score, places=6)
+
+        # 4. pullback セットアップOK(基準未達) かつ breakout セットアップOK(整合性ガード抑止) 時の理由文言
+        fs_both_setup = self._build_feature_set(
+            {
+                "M001_MAAlignmentScore": 70.0,
+                "T001_TrendStrengthScore": 70.0,
+                "P001_PullbackScore": 56.0,  # >= 55 だがスコアは < 60
+                "P002_BreakoutScore": 85.0,  # >= 55 かつ高スコアだがブロックされる
+                "O001_MomentumScore": 45.0,
+                "V001_VolumeScore": 45.0,
+                "R001_VolatilityScore": 45.0,
+            }
+        )
+        bars_block = self._build_bars(
+            [3500.0] * 28 + [3480.0, 3455.0],
+            opens=[3500.0] * 28 + [3490.0, 3470.0],
+            volumes=[4_000_000] * 29 + [2_200_000],
+        )
+        cfg_block = StrategyScoreConfig(
+            breakout_block_consecutive_down_days=2,
+            breakout_block_bearish_down_day=True,
+            breakout_min_volume_ratio=0.8,
+        )
+        res_block = StrategyScoreCalculator(cfg_block).calculate([fs_both_setup], [], ohlcv_data=bars_block)[0]
+        self.assertEqual(res_block.strategy_type, "watch")
+        self.assertTrue(any("ブレイクアウトは整合性ガードにより抑止され" in r for r in res_block.reasons))
+
 
 if __name__ == "__main__":
     unittest.main()

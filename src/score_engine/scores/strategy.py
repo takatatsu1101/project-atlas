@@ -1,6 +1,6 @@
 import math
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel
 
 from src.model.data_models import (
@@ -104,6 +104,43 @@ class StrategyScoreConfig(BaseModel):
     # 必須特徴量チェック
     require_core_features: bool = True
 
+    # ATR 適正帯軽微減点（1,000〜5,000円帯など）
+    atr_elevated_price_floor: float = 1000.0
+    atr_elevated_min_pct: Optional[float] = None
+    atr_elevated_max_pct: Optional[float] = None
+    atr_elevated_penalty: float = 0.0
+
+    # 直近売り圧力ガード（大陰線/急落＋出来高急増）
+    selling_pressure_lookback_days: int = 5
+    selling_pressure_drop_pct: Optional[float] = None
+    selling_pressure_volume_ratio: float = 1.2
+    selling_pressure_mode: Literal["exclude", "penalty"] = "penalty"
+    selling_pressure_penalty: float = 0.0
+    today_bearish_volume_ratio: Optional[float] = None
+    today_bearish_volume_penalty: float = 0.0
+
+    # 高値圏失速ガード（60日安値比 or SMA200比 >= threshold かつ SMA25 5日傾き <= max_slope）
+    high_zone_stall_gain_pct: Optional[float] = None
+    high_zone_stall_max_sma25_slope_pct: float = 0.0
+    high_zone_stall_mode: Literal["exclude", "penalty"] = "penalty"
+    high_zone_stall_penalty: float = 0.0
+
+    # 上値余地不足減点（pullback 戦略専用）
+    pullback_min_upside_pct: Optional[float] = None
+    pullback_low_upside_penalty: float = 0.0
+
+    # 業種モメンタム下位ガード（neutral/bullish 時は mode に従い除外または大幅減点、bearish 時は軽微減点）
+    weak_sector_momentum_threshold: Optional[float] = None
+    weak_sector_above_sma25_threshold: Optional[float] = None
+    weak_sector_mode: Literal["exclude", "penalty"] = "penalty"
+    weak_sector_penalty: float = 0.0
+    weak_sector_bearish_penalty: float = 0.0
+
+    # ブレイクアウト戦略の続落・薄商い整合性ガード
+    breakout_block_consecutive_down_days: Optional[int] = None
+    breakout_block_bearish_down_day: bool = False
+    breakout_min_volume_ratio: Optional[float] = None
+
 
 class StrategyScoreCalculator(IScoreCalculator):
     """3段階ゲートと2戦略（押し目買い／ブレイクアウト）を用いたスコア計算クラス"""
@@ -133,6 +170,8 @@ class StrategyScoreCalculator(IScoreCalculator):
         pattern_map = self._index_by_symbol_date(pattern_sets or [])
         ohlcv_map = self._index_by_symbol_date(ohlcv_data or [])
         indicator_map = self._index_by_symbol_date(indicator_sets or [])
+        ohlcv_by_symbol = self._group_by_symbol_sorted(ohlcv_data or [])
+        indicators_by_symbol = self._group_by_symbol_sorted(indicator_sets or [])
 
         results: List[ScoreResultModel] = []
         for fs in feature_sets:
@@ -142,7 +181,13 @@ class StrategyScoreCalculator(IScoreCalculator):
             ind_set = indicator_map.get(key)
             results.append(
                 self._evaluate_single_day(
-                    fs, ps, ohlcv, ind_set, market_context=market_context
+                    fs,
+                    ps,
+                    ohlcv,
+                    ind_set,
+                    market_context=market_context,
+                    symbol_ohlcv=ohlcv_by_symbol.get(fs.symbol),
+                    symbol_indicators=indicators_by_symbol.get(fs.symbol),
                 )
             )
 
@@ -155,6 +200,8 @@ class StrategyScoreCalculator(IScoreCalculator):
         ohlcv: Optional[OhlcvModel],
         indicator_set: Optional[IndicatorSetModel],
         market_context: Optional[MarketContextModel] = None,
+        symbol_ohlcv: Optional[List[OhlcvModel]] = None,
+        symbol_indicators: Optional[List[IndicatorSetModel]] = None,
     ) -> ScoreResultModel:
         """1日分の特徴量・パターン等から戦略スコアと根拠を算出する。"""
         feature_map: Dict[str, FeatureResultModel] = {
@@ -250,6 +297,17 @@ class StrategyScoreCalculator(IScoreCalculator):
         # ボラティリティ安定性（新R001: 高いほど低リスク・VCP収縮良好）と異常過熱ペナルティ
         volatility_stability = self._clip_score(vol_score)
         penalty_score = 0.0
+        hard_exclusion_reasons: List[str] = []
+        fs_date = self._normalize_date(feature_set.date)
+        recent_ctx = self._extract_recent_price_context(
+            symbol_ohlcv=symbol_ohlcv,
+            symbol_indicators=symbol_indicators,
+            fs_date=fs_date,
+            feature_map=feature_map,
+            ohlcv=ohlcv,
+            indicator_set=indicator_set,
+            risk_metrics=risk_metrics,
+        )
         volatility_ratio = risk_metrics.get("volatility_ratio")
         low_vol_score_threshold = 100.0 - self.config.extreme_volatility_threshold
         is_extreme_volatility = (
@@ -261,6 +319,77 @@ class StrategyScoreCalculator(IScoreCalculator):
             ratio_info = f", ratio={volatility_ratio:.2f}" if volatility_ratio is not None else ""
             reasons.append(
                 f"異常ボラティリティ過熱(R001={vol_score:.1f}{ratio_info})のため {self.config.extreme_volatility_penalty:.1f} 点を減点しました。"
+            )
+
+        # ATR 適正帯超過による軽微減点（1,000〜5,000円帯など）
+        atr_pct_val = risk_metrics.get("atr_pct")
+        if (
+            self.config.atr_elevated_min_pct is not None
+            and self.config.atr_elevated_penalty > 0.0
+            and atr_pct_val is not None
+            and close_price is not None
+            and close_price >= self.config.atr_elevated_price_floor
+            and atr_pct_val > self.config.atr_elevated_min_pct
+            and (
+                self.config.atr_elevated_max_pct is None
+                or atr_pct_val <= self.config.atr_elevated_max_pct
+            )
+        ):
+            penalty_score += self.config.atr_elevated_penalty
+            reasons.append(
+                f"ATR14高め({atr_pct_val:.2f}%)のため {self.config.atr_elevated_penalty:.1f} 点を減点しました。"
+            )
+
+        # 直近売り圧力ガード（急落＋出来高急増）
+        selling_hits = recent_ctx.get("selling_pressure_hits") or []
+        if selling_hits:
+            detail_str = ", ".join(selling_hits)
+            if self.config.selling_pressure_mode == "exclude":
+                hard_exclusion_reasons.append(f"売り圧力({detail_str})")
+                reasons.append(f"直近売り圧力({detail_str})のため除外対象としました。")
+            elif self.config.selling_pressure_penalty > 0.0:
+                penalty_score += self.config.selling_pressure_penalty
+                reasons.append(
+                    f"直近売り圧力({detail_str})のため {self.config.selling_pressure_penalty:.1f} 点を減点しました。"
+                )
+
+        # 当日陰線＋出来高急増の減点（同一バーが既に売り圧力ヒット済みの場合は二重減点を回避）
+        if (
+            recent_ctx.get("today_bearish_high_volume")
+            and not recent_ctx.get("today_hit_selling_pressure")
+            and self.config.today_bearish_volume_penalty > 0.0
+        ):
+            vol_r = recent_ctx.get("volume_ratio")
+            vol_label = f"{vol_r:.2f}x" if vol_r is not None else "N/A"
+            penalty_score += self.config.today_bearish_volume_penalty
+            reasons.append(
+                f"当日陰線＋出来高増({vol_label})のため {self.config.today_bearish_volume_penalty:.1f} 点を減点しました。"
+            )
+
+        # 高値圏失速ガード（60日安値比 or SMA200比 >= threshold かつ SMA25 5日傾き <= max_slope）
+        if recent_ctx.get("high_zone_stall"):
+            stall_detail = recent_ctx.get("high_zone_stall_detail", "")
+            if self.config.high_zone_stall_mode == "exclude":
+                hard_exclusion_reasons.append("高値圏失速")
+                reasons.append(f"高値圏失速({stall_detail})のため除外対象としました。")
+            elif self.config.high_zone_stall_penalty > 0.0:
+                penalty_score += self.config.high_zone_stall_penalty
+                reasons.append(
+                    f"高値圏失速({stall_detail})のため {self.config.high_zone_stall_penalty:.1f} 点を減点しました。"
+                )
+
+        # 上値余地不足（pullback 戦略専用）
+        pullback_low_upside_penalty = 0.0
+        pullback_upside_pct = recent_ctx.get("pullback_upside_pct")
+        if (
+            self.config.pullback_min_upside_pct is not None
+            and self.config.pullback_low_upside_penalty > 0.0
+            and pullback_upside_pct is not None
+            and pullback_upside_pct < self.config.pullback_min_upside_pct
+        ):
+            pullback_low_upside_penalty = self.config.pullback_low_upside_penalty
+            reasons.append(
+                f"押し目上値余地不足({pullback_upside_pct:.1f}% < {self.config.pullback_min_upside_pct:.1f}%)のため押し目買いから {pullback_low_upside_penalty:.1f} 点を減点しました。"
             )
 
         # 戦略別 RSI ベル型評価・RSI過熱減点・短期反転加点
@@ -377,7 +506,6 @@ class StrategyScoreCalculator(IScoreCalculator):
                 )
 
         # 市場コンテキスト（RS・業種モメンタム・業種内相対バリュエーション・地合いレジーム）の整合解決
-        fs_date = self._normalize_date(feature_set.date)
         context_applied = False
         sym_ctx: Optional[SymbolMarketMetricsModel] = None
         if market_context is not None and market_context.is_active:
@@ -425,6 +553,54 @@ class StrategyScoreCalculator(IScoreCalculator):
         )
         breakout_regime_penalty = max(0.0, raw_penalty) if raw_penalty is not None else 0.0
 
+        # 下位業種モメンタムガード（地合い別）
+        if (
+            context_applied
+            and market_context is not None
+            and sym_ctx is not None
+            and sym_ctx.sector_33
+            and (
+                self.config.weak_sector_momentum_threshold is not None
+                or self.config.weak_sector_above_sma25_threshold is not None
+            )
+        ):
+            sec_model = market_context.sector_metrics.get(sym_ctx.sector_33)
+            if sec_model is not None and sec_model.is_sufficient:
+                sec_mom_val = sec_model.sector_momentum_score
+                sec_above25 = sec_model.above_sma25_ratio
+                is_weak_sector = (
+                    (
+                        self.config.weak_sector_momentum_threshold is not None
+                        and sec_mom_val is not None
+                        and sec_mom_val < self.config.weak_sector_momentum_threshold
+                    )
+                    or (
+                        self.config.weak_sector_above_sma25_threshold is not None
+                        and sec_above25 is not None
+                        and sec_above25 < self.config.weak_sector_above_sma25_threshold
+                    )
+                )
+                if is_weak_sector:
+                    mom_str = f"{sec_mom_val:.1f}" if sec_mom_val is not None else "N/A"
+                    if market_context.regime in ("neutral", "bullish"):
+                        if self.config.weak_sector_mode == "exclude":
+                            hard_exclusion_reasons.append(
+                                f"下位業種({sym_ctx.sector_33}:{mom_str})"
+                            )
+                            reasons.append(
+                                f"下位業種({sym_ctx.sector_33}, モメンタム={mom_str}, 地合い={market_context.regime})のため除外対象としました。"
+                            )
+                        elif self.config.weak_sector_penalty > 0.0:
+                            penalty_score += self.config.weak_sector_penalty
+                            reasons.append(
+                                f"下位業種({sym_ctx.sector_33}, モメンタム={mom_str}, 地合い={market_context.regime})のため {self.config.weak_sector_penalty:.1f} 点を減点しました。"
+                            )
+                    elif market_context.regime == "bearish" and self.config.weak_sector_bearish_penalty > 0.0:
+                        penalty_score += self.config.weak_sector_bearish_penalty
+                        reasons.append(
+                            f"地合い悪化時の下位業種({sym_ctx.sector_33}, モメンタム={mom_str})のため軽微減点 {self.config.weak_sector_bearish_penalty:.1f} 点を適用しました。"
+                        )
+
         # 両戦略スコアの算出
         raw_pullback = (
             p001 * self.config.pullback_weight_p001
@@ -438,6 +614,7 @@ class StrategyScoreCalculator(IScoreCalculator):
             + short_rsi_rebound_bonus
             + pullback_dryup_rebound_bonus
             - penalty_score
+            - pullback_low_upside_penalty
             + pullback_context_adj
         )
         raw_breakout = (
@@ -512,7 +689,39 @@ class StrategyScoreCalculator(IScoreCalculator):
         pullback_strategy_score = self._clip_score(raw_pullback)
         breakout_strategy_score = self._clip_score(raw_breakout)
 
-        # 第2関門・推奨戦略タイプおよび代表スコアの連動決定
+        # 第2関門・ブレイクアウト整合性ガード・推奨戦略タイプおよび代表スコアの連動決定
+        breakout_blocked_reasons: List[str] = []
+        consec_down = recent_ctx.get("consecutive_down_days")
+        if (
+            self.config.breakout_block_consecutive_down_days is not None
+            and consec_down is not None
+            and consec_down >= self.config.breakout_block_consecutive_down_days
+        ):
+            breakout_blocked_reasons.append(f"{consec_down}日続落")
+        if (
+            self.config.breakout_block_bearish_down_day
+            and recent_ctx.get("today_bearish_down_day")
+        ):
+            breakout_blocked_reasons.append("当日下落陰線")
+        cur_vol_ratio = recent_ctx.get("volume_ratio")
+        if (
+            self.config.breakout_min_volume_ratio is not None
+            and cur_vol_ratio is not None
+            and cur_vol_ratio < self.config.breakout_min_volume_ratio
+        ):
+            breakout_blocked_reasons.append(
+                f"出来高不足({cur_vol_ratio:.2f}x<{self.config.breakout_min_volume_ratio:.2f}x)"
+            )
+        if (
+            breakout_blocked_reasons
+            and gate1_passed
+            and not high_conf_double_top
+            and p002 >= self.config.min_breakout_setup_score
+        ):
+            reasons.append(
+                f"ブレイクアウト整合性ガード({'/'.join(breakout_blocked_reasons)})により breakout 採用を抑止しました。"
+            )
+
         strategy_type, total_score = self._decide_strategy_and_score(
             gate1_passed=gate1_passed,
             high_conf_double_top=high_conf_double_top,
@@ -521,6 +730,7 @@ class StrategyScoreCalculator(IScoreCalculator):
             p001=p001,
             p002=p002,
             breakout_threshold_delta=breakout_threshold_delta,
+            breakout_blocked=bool(breakout_blocked_reasons),
         )
 
         if strategy_type == "pullback":
@@ -535,13 +745,23 @@ class StrategyScoreCalculator(IScoreCalculator):
             if gate1_passed and not high_conf_double_top:
                 pullback_setup_ok = p001 >= self.config.min_pullback_setup_score
                 breakout_setup_ok = p002 >= self.config.min_breakout_setup_score
-                if not pullback_setup_ok and not breakout_setup_ok:
+                effective_breakout_setup_ok = breakout_setup_ok and not breakout_blocked_reasons
+                if not pullback_setup_ok and not effective_breakout_setup_ok:
+                    if breakout_setup_ok and breakout_blocked_reasons:
+                        reasons.append(
+                            f"押し目セットアップ条件（P001>={self.config.min_pullback_setup_score:.1f}）未達かつブレイクアウト整合性ガード抑止のため見送り(watch)としました。"
+                        )
+                    else:
+                        reasons.append(
+                            f"主軸セットアップ条件（P001>={self.config.min_pullback_setup_score:.1f} または P002>={self.config.min_breakout_setup_score:.1f}）未達のため見送り(watch)としました。"
+                        )
+                elif pullback_setup_ok and breakout_setup_ok and breakout_blocked_reasons:
                     reasons.append(
-                        f"主軸セットアップ条件（P001>={self.config.min_pullback_setup_score:.1f} または P002>={self.config.min_breakout_setup_score:.1f}）未達のため見送り(watch)としました。"
+                        f"ブレイクアウトは整合性ガードにより抑止され、押し目スコア({pullback_strategy_score:.1f})がエントリー基準({self.config.min_entry_score:.1f})未満のため見送り(watch)としました（押し目: {pullback_strategy_score:.1f} / ブレイク: {breakout_strategy_score:.1f}）。"
                     )
                 else:
                     effective_bo_entry = self.config.min_entry_score + breakout_threshold_delta
-                    if breakout_threshold_delta > 0.0 and breakout_setup_ok:
+                    if breakout_threshold_delta > 0.0 and effective_breakout_setup_ok:
                         reasons.append(
                             f"適格戦略の総合スコアがエントリー基準(押し目:{self.config.min_entry_score:.1f} / ブレイク:{effective_bo_entry:.1f})未満のため見送り(watch)としました（押し目: {pullback_strategy_score:.1f} / ブレイク: {breakout_strategy_score:.1f}）。"
                         )
@@ -565,6 +785,20 @@ class StrategyScoreCalculator(IScoreCalculator):
             "gate1_passed": gate1_passed,
             "volatility_stability": volatility_stability,
             "double_top_confidence": double_top_conf,
+            "hard_exclusion_reasons": hard_exclusion_reasons,
+            "breakout_blocked_reasons": breakout_blocked_reasons,
+            "guard_metrics": {
+                "selling_pressure_hits": selling_hits,
+                "today_bearish_high_volume": bool(recent_ctx.get("today_bearish_high_volume")),
+                "high_zone_stall": bool(recent_ctx.get("high_zone_stall")),
+                "gain_from_low60_pct": recent_ctx.get("gain_from_low60_pct"),
+                "gain_from_sma200_pct": recent_ctx.get("gain_from_sma200_pct"),
+                "sma25_slope_5d_pct": recent_ctx.get("sma25_slope_5d_pct"),
+                "pullback_upside_pct": pullback_upside_pct,
+                "consecutive_down_days": consec_down,
+                "today_bearish_down_day": bool(recent_ctx.get("today_bearish_down_day")),
+                "volume_ratio": cur_vol_ratio,
+            },
         }
 
         if context_applied and market_context is not None:
@@ -642,6 +876,7 @@ class StrategyScoreCalculator(IScoreCalculator):
         p001: float,
         p002: float,
         breakout_threshold_delta: float = 0.0,
+        breakout_blocked: bool = False,
     ) -> Tuple[str, float]:
         """第2関門の適格性判定に基づき、推奨戦略タイプと代表スコアを連動して決定する。"""
         base_ok = gate1_passed and not high_conf_double_top
@@ -655,6 +890,7 @@ class StrategyScoreCalculator(IScoreCalculator):
         )
         breakout_eligible = (
             base_ok
+            and not breakout_blocked
             and (p002 >= self.config.min_breakout_setup_score)
             and (breakout_score >= effective_breakout_min_entry)
         )
@@ -799,6 +1035,258 @@ class StrategyScoreCalculator(IScoreCalculator):
         for item in items:
             indexed[(item.symbol, self._normalize_date(item.date))] = item
         return indexed
+
+    def _group_by_symbol_sorted(self, items: List[Any]) -> Dict[str, List[Any]]:
+        grouped: Dict[str, List[Any]] = {}
+        for item in items:
+            grouped.setdefault(item.symbol, []).append(item)
+        for sym in grouped:
+            grouped[sym].sort(key=lambda x: self._normalize_date(x.date))
+        return grouped
+
+    @staticmethod
+    def _compute_recent_swing_high(
+        bars: List[OhlcvModel],
+        lookback_bars: int = 120,
+        pivot_window: int = 3,
+    ) -> Optional[float]:
+        """
+        確定済みの直近戻り高値（3本フラクタル）を算出する。
+        右側 pivot_window 本がすべてスライス内に存在するもののみを対象とし先読みを排除する。
+        """
+        if not bars or lookback_bars <= 0 or pivot_window <= 0:
+            return None
+        window = bars[-lookback_bars:]
+        n = len(window)
+        if n < pivot_window * 2 + 1:
+            return None
+        swing_high: Optional[float] = None
+        for i in range(pivot_window, n - pivot_window):
+            sub_highs = [float(b.high) for b in window[i - pivot_window : i + pivot_window + 1]]
+            bar_high = float(window[i].high)
+            if not math.isfinite(bar_high) or not all(math.isfinite(h) for h in sub_highs):
+                continue
+            if bar_high >= max(sub_highs):
+                swing_high = bar_high
+        return swing_high
+
+    def _extract_recent_price_context(
+        self,
+        symbol_ohlcv: Optional[List[OhlcvModel]],
+        symbol_indicators: Optional[List[IndicatorSetModel]],
+        fs_date: date,
+        feature_map: Dict[str, FeatureResultModel],
+        ohlcv: Optional[OhlcvModel],
+        indicator_set: Optional[IndicatorSetModel],
+        risk_metrics: Dict[str, Optional[float]],
+    ) -> Dict[str, Any]:
+        """
+        fs_date 以前の OHLCV・指標スライスのみから、新ガード判定に必要なメトリクスを算出する。
+        先読みバイアスおよび NaN/inf 混入を完全に排除する。
+        """
+        bars = [
+            b for b in (symbol_ohlcv or []) if self._normalize_date(b.date) <= fs_date
+        ]
+        inds = [
+            ind for ind in (symbol_indicators or []) if self._normalize_date(ind.date) <= fs_date
+        ]
+
+        # 当日出来高倍率（直前最大25営業日平均ベース優先、なければ risk_metrics）
+        volume_ratio: Optional[float] = None
+        if len(bars) >= 2:
+            prev_vols = [
+                float(b.volume)
+                for b in bars[max(0, len(bars) - 26) : len(bars) - 1]
+                if math.isfinite(float(b.volume)) and float(b.volume) >= 0.0
+            ]
+            today_vol = float(bars[-1].volume)
+            if prev_vols and math.isfinite(today_vol) and today_vol >= 0.0:
+                avg_v = sum(prev_vols) / len(prev_vols)
+                if avg_v > 0.0:
+                    volume_ratio = today_vol / avg_v
+        if volume_ratio is None:
+            volume_ratio = risk_metrics.get("volume_ratio")
+
+        # 売り圧力チェック（直近 N 営業日以内の急落＋出来高急増）
+        selling_hits: List[str] = []
+        today_hit_selling_pressure = False
+        if self.config.selling_pressure_drop_pct is not None and len(bars) >= 2:
+            lb = max(1, int(self.config.selling_pressure_lookback_days))
+            start_idx = max(1, len(bars) - lb)
+            for idx in range(start_idx, len(bars)):
+                prev_c = float(bars[idx - 1].close)
+                cur_c = float(bars[idx].close)
+                cur_v = float(bars[idx].volume)
+                if (
+                    not math.isfinite(prev_c)
+                    or not math.isfinite(cur_c)
+                    or not math.isfinite(cur_v)
+                    or prev_c <= 0.0
+                    or cur_v < 0.0
+                ):
+                    continue
+                chg_pct = (cur_c - prev_c) / prev_c * 100.0
+                prev_v_win = [
+                    float(b.volume)
+                    for b in bars[max(0, idx - 25) : idx]
+                    if math.isfinite(float(b.volume)) and float(b.volume) >= 0.0
+                ]
+                if not prev_v_win:
+                    continue
+                avg_v = sum(prev_v_win) / len(prev_v_win)
+                if avg_v <= 0.0:
+                    continue
+                vr = cur_v / avg_v
+                if (
+                    chg_pct <= self.config.selling_pressure_drop_pct
+                    and vr >= self.config.selling_pressure_volume_ratio
+                ):
+                    dt_str = self._normalize_date(bars[idx].date).isoformat()
+                    selling_hits.append(f"{dt_str} {chg_pct:+.1f}%/{vr:.2f}x")
+                    if idx == len(bars) - 1:
+                        today_hit_selling_pressure = True
+
+        # 当日陰線・連続下落日数
+        today_bar = bars[-1] if bars else ohlcv
+        today_open = float(today_bar.open) if today_bar is not None else None
+        today_close = float(today_bar.close) if today_bar is not None else None
+        today_bearish = (
+            today_open is not None
+            and today_close is not None
+            and math.isfinite(today_open)
+            and math.isfinite(today_close)
+            and today_close < today_open
+        )
+        today_bearish_high_volume = (
+            self.config.today_bearish_volume_ratio is not None
+            and today_bearish
+            and volume_ratio is not None
+            and volume_ratio >= self.config.today_bearish_volume_ratio
+        )
+
+        consecutive_down_days: Optional[int] = None
+        today_bearish_down_day = False
+        if len(bars) >= 2:
+            cnt = 0
+            for idx in range(len(bars) - 1, 0, -1):
+                c_cur = float(bars[idx].close)
+                c_prev = float(bars[idx - 1].close)
+                if not math.isfinite(c_cur) or not math.isfinite(c_prev):
+                    break
+                if c_cur < c_prev:
+                    cnt += 1
+                else:
+                    break
+            consecutive_down_days = cnt
+            prev_close_last = float(bars[-2].close)
+            today_bearish_down_day = (
+                today_bearish
+                and today_close is not None
+                and math.isfinite(prev_close_last)
+                and today_close < prev_close_last
+            )
+
+        # 高値圏失速メトリクス（60日安値比・SMA200比・SMA25 5日傾き）
+        latest_close = (
+            today_close if (today_close is not None and math.isfinite(today_close)) else None
+        )
+        gain_from_low60_pct: Optional[float] = None
+        if latest_close is not None and bars:
+            low60_vals = [float(b.low) for b in bars[-60:] if math.isfinite(float(b.low))]
+            if low60_vals:
+                low60 = min(low60_vals)
+                if low60 > 0.0:
+                    gain_from_low60_pct = (latest_close - low60) / low60 * 100.0
+
+        sma200: Optional[float] = None
+        if inds:
+            sma200 = self._to_optional_float(inds[-1].indicators.get("SMA200"))
+        if sma200 is None and indicator_set is not None:
+            sma200 = self._to_optional_float(indicator_set.indicators.get("SMA200"))
+        if sma200 is None:
+            sma200 = self._get_metadata_float(
+                feature_map, ("M001_MAAlignmentScore", "T001_TrendStrengthScore"), "sma200"
+            )
+        gain_from_sma200_pct: Optional[float] = None
+        if latest_close is not None and sma200 is not None and sma200 > 0.0:
+            gain_from_sma200_pct = (latest_close - sma200) / sma200 * 100.0
+
+        sma25_slope_5d_pct: Optional[float] = None
+        if len(inds) >= 6:
+            cur_s25 = self._to_optional_float(inds[-1].indicators.get("SMA25"))
+            prev_s25 = self._to_optional_float(inds[-6].indicators.get("SMA25"))
+            if cur_s25 is not None and prev_s25 is not None and prev_s25 > 0.0:
+                sma25_slope_5d_pct = (cur_s25 - prev_s25) / prev_s25 * 100.0
+        if sma25_slope_5d_pct is None:
+            raw_slope = self._get_metadata_float(
+                feature_map, ("M001_MAAlignmentScore",), "sma25_slope_5d"
+            )
+            if raw_slope is not None:
+                sma25_slope_5d_pct = raw_slope * 100.0
+
+        high_zone_stall = False
+        high_zone_stall_detail = ""
+        if (
+            self.config.high_zone_stall_gain_pct is not None
+            and sma25_slope_5d_pct is not None
+            and sma25_slope_5d_pct <= self.config.high_zone_stall_max_sma25_slope_pct
+        ):
+            over_low60 = (
+                gain_from_low60_pct is not None
+                and gain_from_low60_pct >= self.config.high_zone_stall_gain_pct
+            )
+            over_sma200 = (
+                gain_from_sma200_pct is not None
+                and gain_from_sma200_pct >= self.config.high_zone_stall_gain_pct
+            )
+            if over_low60 or over_sma200:
+                high_zone_stall = True
+                parts: List[str] = []
+                if gain_from_low60_pct is not None:
+                    parts.append(f"60日安値比{gain_from_low60_pct:+.1f}%")
+                if gain_from_sma200_pct is not None:
+                    parts.append(f"SMA200比{gain_from_sma200_pct:+.1f}%")
+                parts.append(f"SMA25傾き{sma25_slope_5d_pct:+.2f}%")
+                high_zone_stall_detail = ", ".join(parts)
+
+        # pullback 向け上値余地（当日含む直近60日高値・直近確定戻り高値のうち終値より上にあるレジスタンスまでの最小距離）
+        pullback_upside_pct: Optional[float] = None
+        if latest_close is not None and latest_close > 0.0:
+            high60: Optional[float] = None
+            if bars:
+                high60_vals = [float(b.high) for b in bars[-60:] if math.isfinite(float(b.high))]
+                if high60_vals:
+                    high60 = max(high60_vals)
+            if high60 is None and indicator_set is not None:
+                high60 = self._to_optional_float(indicator_set.indicators.get("HIGHEST_HIGH_60"))
+            if high60 is None:
+                high60 = self._get_metadata_float(
+                    feature_map, ("T001_TrendStrengthScore",), "highest_high_60"
+                )
+            swing_high = self._compute_recent_swing_high(bars) if bars else None
+            resistances = [
+                r for r in (high60, swing_high) if r is not None and r > latest_close
+            ]
+            if resistances:
+                nearest_res = min(resistances)
+                pullback_upside_pct = (nearest_res - latest_close) / latest_close * 100.0
+            elif high60 is not None and latest_close >= high60:
+                pullback_upside_pct = 0.0
+
+        return {
+            "volume_ratio": volume_ratio,
+            "selling_pressure_hits": selling_hits,
+            "today_hit_selling_pressure": today_hit_selling_pressure,
+            "today_bearish_high_volume": today_bearish_high_volume,
+            "today_bearish_down_day": today_bearish_down_day,
+            "consecutive_down_days": consecutive_down_days,
+            "gain_from_low60_pct": gain_from_low60_pct,
+            "gain_from_sma200_pct": gain_from_sma200_pct,
+            "sma25_slope_5d_pct": sma25_slope_5d_pct,
+            "high_zone_stall": high_zone_stall,
+            "high_zone_stall_detail": high_zone_stall_detail,
+            "pullback_upside_pct": pullback_upside_pct,
+        }
 
     @staticmethod
     def _get_feature_score(

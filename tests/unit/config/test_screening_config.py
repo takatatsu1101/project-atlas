@@ -205,12 +205,29 @@ ranking:
         cfg = load_screening_config(gemini_yaml)
         self.assertEqual(cfg.pre_screening.target_markets, ["プライム"])
         self.assertEqual(cfg.pre_screening.min_avg_trading_value, 3_000_000_000.0)
+        self.assertEqual(cfg.pre_screening.min_close, 500.0)
         self.assertEqual(cfg.pre_screening.max_close, 5000.0)
+        self.assertEqual(cfg.pre_screening.low_price_upper_bound, 1000.0)
+        self.assertEqual(cfg.pre_screening.low_price_min_avg_trading_value, 5_000_000_000.0)
+        self.assertEqual(cfg.pre_screening.low_price_min_atr_pct, 2.0)
+        self.assertEqual(cfg.pre_screening.low_price_max_atr_pct, 4.0)
+        self.assertEqual(cfg.pre_screening.min_atr_pct, 1.2)
+        self.assertEqual(cfg.pre_screening.max_atr_pct, 4.5)
+        self.assertAlmostEqual(cfg.strategy_score.double_top_penalty_factor, 0.35)
+        self.assertEqual(cfg.strategy_score.selling_pressure_mode, "exclude")
+        self.assertEqual(cfg.strategy_score.weak_sector_mode, "exclude")
+        self.assertEqual(cfg.strategy_score.high_zone_stall_mode, "penalty")
+        self.assertEqual(cfg.strategy_score.breakout_block_consecutive_down_days, 2)
+        self.assertTrue(cfg.strategy_score.breakout_block_bearish_down_day)
+        self.assertEqual(cfg.strategy_score.breakout_min_volume_ratio, 0.8)
+        self.assertEqual(cfg.market_context.min_sector_size, 2)
+        self.assertEqual(cfg.market_context.sector_momentum_adjustment_max, 5.5)
         self.assertIn("gemini", cfg.output.formats)
         self.assertEqual(cfg.output.gemini_brief_latest_name, "gemini_brief_latest.md")
         self.assertIsNone(cfg.output.gemini_brief_drive_folder_id)
+        self.assertIsNone(cfg.output.watch_file)
         self.assertIsNone(cfg.output.watch_sheet_id)
-        self.assertEqual(cfg.output.watch_sheet_statuses, ["発注予定", "監視中"])
+        self.assertEqual(cfg.output.watch_sheet_statuses, ["保有中", "発注予定", "監視中"])
 
     def test_output_config_drive_folder_id_default_and_yaml(self):
         """OutputConfig.gemini_brief_drive_folder_id のデフォルト None と YAML 上書きを検証"""
@@ -246,6 +263,18 @@ output:
             cfg = load_screening_config(yaml_path)
             self.assertEqual(cfg.output.watch_sheet_id, "dummy_sheet_abc")
             self.assertEqual(cfg.output.watch_sheet_statuses, ["監視中", "保有中"])
+
+    def test_output_config_watch_file_default_and_yaml_override(self):
+        """OutputConfig.watch_file のデフォルト None と YAML 上書きを検証"""
+        self.assertIsNone(OutputConfig().watch_file)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_path = Path(tmpdir) / "watch_file_cfg.yaml"
+            yaml_path.write_text(
+                "output:\n  watch_file: \"config/watchlist.json\"\n",
+                encoding="utf-8",
+            )
+            cfg = load_screening_config(yaml_path)
+            self.assertEqual(cfg.output.watch_file, "config/watchlist.json")
 
 
 if __name__ == "__main__":

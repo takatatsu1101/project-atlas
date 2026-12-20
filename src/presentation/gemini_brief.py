@@ -108,6 +108,51 @@ class OhlcvCompactRow(BaseModel):
     volume_ratio: Optional[float] = None
 
 
+class PositionSizingInfo(BaseModel):
+    """4区分ポジションサイジング結果（最大保有金額50万円・株価500〜5,000円準拠）"""
+
+    shares: Optional[int] = None
+    mode: Optional[str] = None
+    label: str = "対象外"
+    required_capital: Optional[float] = None
+
+
+def compute_position_sizing_4tier(close: Optional[float]) -> PositionSizingInfo:
+    """
+    終値ベースの4区分推奨株数・運用モード・必要資金を算出する純粋関数。
+    - 2,501〜5,000円（2,500 < close <= 5,000）: 100株（一括）
+    - 1,251〜2,500円（1,250 < close <= 2,500）: 200株（2分割）
+    - 626〜1,250円（625 < close <= 1,250）: 400株（2分割）
+    - 500〜625円（500 <= close <= 625）: 600株（2分割）
+    """
+    if close is None or isinstance(close, bool):
+        return PositionSizingInfo()
+    try:
+        c = float(close)
+    except (TypeError, ValueError):
+        return PositionSizingInfo()
+    if not math.isfinite(c):
+        return PositionSizingInfo()
+
+    if 2500.0 < c <= 5000.0:
+        shares, mode = 100, "一括"
+    elif 1250.0 < c <= 2500.0:
+        shares, mode = 200, "2分割"
+    elif 625.0 < c <= 1250.0:
+        shares, mode = 400, "2分割"
+    elif 500.0 <= c <= 625.0:
+        shares, mode = 600, "2分割"
+    else:
+        return PositionSizingInfo()
+
+    return PositionSizingInfo(
+        shares=shares,
+        mode=mode,
+        label=f"{shares}株（{mode}）",
+        required_capital=c * shares,
+    )
+
+
 class GeminiStockBriefData(BaseModel):
     """Gemini ブリーフ出力用の1銘柄分の統合判断材料"""
 
@@ -115,6 +160,12 @@ class GeminiStockBriefData(BaseModel):
     is_watch_symbol: bool = False
     data_missing: bool = False
     unit_capital: Optional[float] = None
+    recommended_shares: Optional[int] = None
+    position_mode: Optional[str] = None
+    position_sizing_label: Optional[str] = None
+    required_capital: Optional[float] = None
+    passed_primary_screening: Optional[bool] = None
+    exclusion_reasons: List[str] = Field(default_factory=list)
     avg_trading_value_20d_oku: Optional[float] = None
     gap_up_limit_price: Optional[float] = None
     atr14: Optional[float] = None
@@ -957,6 +1008,8 @@ def build_gemini_stock_brief_data(
     market_context: Optional[MarketContextModel] = None,
     as_of_date: Optional[date] = None,
     is_watch_symbol: bool = False,
+    passed_primary_screening: Optional[bool] = None,
+    exclusion_reasons: Optional[Sequence[str]] = None,
 ) -> GeminiStockBriefData:
     """
     1銘柄分の OHLCV・指標・財務・MarketContext から、Gemini ブリーフ用の判断材料を構築する。
@@ -971,16 +1024,20 @@ def build_gemini_stock_brief_data(
         eligible_ohlcv = list(ohlcv_list)
     eligible_ohlcv.sort(key=lambda b: normalize_bar_date(b.date))
 
+    cleaned_reasons = [str(r).strip() for r in (exclusion_reasons or []) if str(r).strip()]
     if not eligible_ohlcv:
         return GeminiStockBriefData(
             result=result,
             is_watch_symbol=is_watch_symbol,
             data_missing=True,
+            passed_primary_screening=passed_primary_screening,
+            exclusion_reasons=cleaned_reasons,
             financial_detail=_extract_financial_detail(result, financial_data),
         )
 
     latest_bar = eligible_ohlcv[-1]
     latest_close = float(latest_bar.close)
+    sizing = compute_position_sizing_4tier(latest_close)
     closes = [float(b.close) for b in eligible_ohlcv]
 
     # 20日平均売買代金（億円）
@@ -1146,6 +1203,12 @@ def build_gemini_stock_brief_data(
         is_watch_symbol=is_watch_symbol,
         data_missing=False,
         unit_capital=latest_close * 100.0,
+        recommended_shares=sizing.shares,
+        position_mode=sizing.mode,
+        position_sizing_label=sizing.label,
+        required_capital=sizing.required_capital,
+        passed_primary_screening=passed_primary_screening,
+        exclusion_reasons=cleaned_reasons,
         avg_trading_value_20d_oku=avg_tv_20_oku,
         gap_up_limit_price=latest_close * 1.03,
         atr14=float(atr14) if atr14 is not None else None,
@@ -1292,8 +1355,33 @@ def _render_market_section(
                 f"{_fmt_num(sm.sector_momentum_score, '.1f')} |"
             )
 
+    insufficient_sectors: List[SectorMetricsModel] = sorted(
+        [
+            sm
+            for sm in market_context.sector_metrics.values()
+            if not sm.is_sufficient or sm.sector_momentum_score is None
+        ],
+        key=lambda s: (-s.member_count, s.sector_33),
+    )
+    if insufficient_sectors:
+        ins_label = ", ".join(
+            f"{sm.sector_33}({sm.member_count}銘柄)" for sm in insufficient_sectors
+        )
+        lines.append("")
+        lines.append(f"- **業種モメンタム算出対象外（銘柄数不足）**: {ins_label}")
+
     lines.append("")
     return lines
+
+
+def _format_primary_status_label(item: GeminiStockBriefData) -> str:
+    if item.passed_primary_screening is True:
+        return "通過"
+    if item.exclusion_reasons:
+        return "除外: " + ", ".join(item.exclusion_reasons)
+    if item.passed_primary_screening is False:
+        return "除外"
+    return "-"
 
 
 def _render_stock_summary_table(
@@ -1303,32 +1391,40 @@ def _render_stock_summary_table(
     lines: List[str] = []
     if include_rank:
         lines.append(
-            "| 順位 | コード | 銘柄名 | 業種 | 戦略 | 総合 | 終値 | 1単元資金 | 20日売買代金 | +3%上限 | RS順位 | 60日POC |"
+            "| 順位 | コード | 銘柄名 | 業種 | 戦略 | 総合 | 終値 | 推奨株数・運用 | 必要資金 | 1単元資金 | 20日売買代金 | +3%上限 | RS順位 | 60日POC |"
         )
-        lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append("|---:|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|")
     else:
         lines.append(
-            "| コード | 銘柄名 | 業種 | 戦略 | 総合 | 終値 | 1単元資金 | 20日売買代金 | +3%上限 | RS順位 | 60日POC |"
+            "| コード | 銘柄名 | 業種 | 1次判定 | 戦略 | 総合 | 終値 | 推奨株数・運用 | 必要資金 | 1単元資金 | 20日売買代金 | +3%上限 | RS順位 | 60日POC |"
         )
-        lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append("|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|")
 
     for item in items:
         r = item.result
         close_val = r.key_levels.get("close")
         rs_str = _fmt_num(item.rs_percentile, ".1f")
         tv_str = _fmt_num(item.avg_trading_value_20d_oku, ".1f", "億")
+        sizing_label = item.position_sizing_label or compute_position_sizing_4tier(close_val).label
+        req_cap_val = (
+            item.required_capital
+            if item.required_capital is not None
+            else compute_position_sizing_4tier(close_val).required_capital
+        )
+        req_cap_str = _fmt_yen(req_cap_val)
         if include_rank:
             rank_str = str(r.rank) if r.rank is not None else "-"
             lines.append(
                 f"| {rank_str} | {r.symbol} | {r.company_name} | {r.sector or '-'} | {r.strategy_type} | "
-                f"{r.total_score:.1f} | {_fmt_yen(close_val)} | {_fmt_yen(item.unit_capital)} | "
-                f"{tv_str} | {_fmt_yen(item.gap_up_limit_price)} | {rs_str} | {_fmt_yen(item.poc_60d)} |"
+                f"{r.total_score:.1f} | {_fmt_yen(close_val)} | {sizing_label} | {req_cap_str} | "
+                f"{_fmt_yen(item.unit_capital)} | {tv_str} | {_fmt_yen(item.gap_up_limit_price)} | {rs_str} | {_fmt_yen(item.poc_60d)} |"
             )
         else:
+            status_label = _format_primary_status_label(item)
             lines.append(
-                f"| {r.symbol} | {r.company_name} | {r.sector or '-'} | {r.strategy_type} | "
-                f"{r.total_score:.1f} | {_fmt_yen(close_val)} | {_fmt_yen(item.unit_capital)} | "
-                f"{tv_str} | {_fmt_yen(item.gap_up_limit_price)} | {rs_str} | {_fmt_yen(item.poc_60d)} |"
+                f"| {r.symbol} | {r.company_name} | {r.sector or '-'} | {status_label} | {r.strategy_type} | "
+                f"{r.total_score:.1f} | {_fmt_yen(close_val)} | {sizing_label} | {req_cap_str} | "
+                f"{_fmt_yen(item.unit_capital)} | {tv_str} | {_fmt_yen(item.gap_up_limit_price)} | {rs_str} | {_fmt_yen(item.poc_60d)} |"
             )
     lines.append("")
     return lines
@@ -1344,7 +1440,19 @@ def _render_stock_detail_block(
         "",
     ]
 
+    def _append_primary_status_line() -> None:
+        if not (item.is_watch_symbol or item.passed_primary_screening is not None or item.exclusion_reasons):
+            return
+        if item.passed_primary_screening is True:
+            lines.append("- **1次スクリーニング判定**: `通過`")
+        elif item.exclusion_reasons:
+            tags = ", ".join(f"`{reason}`" for reason in item.exclusion_reasons)
+            lines.append(f"- **1次スクリーニング判定**: `除外`（理由: {tags}）")
+        elif item.passed_primary_screening is False:
+            lines.append("- **1次スクリーニング判定**: `除外`")
+
     if item.data_missing:
+        _append_primary_status_line()
         lines.append("- **状態**: OHLCV データが取得できないため詳細指標を算出できません。")
         lines.append("")
         return lines
@@ -1353,6 +1461,13 @@ def _render_stock_detail_block(
     pb_score = r.sub_scores.get("pullback_strategy_score")
     bo_score = r.sub_scores.get("breakout_strategy_score")
     te_score = r.sub_scores.get("trend_env_score")
+    sizing_info = compute_position_sizing_4tier(close_val)
+    sizing_label = item.position_sizing_label or sizing_info.label
+    req_cap_val = (
+        item.required_capital
+        if item.required_capital is not None
+        else sizing_info.required_capital
+    )
     lines.append(
         f"- **スコア・戦略**: 総合 `{r.total_score:.1f}` / 戦略 `{r.strategy_type}` "
         f"（押し目 `{_fmt_num(pb_score, '.1f')}` / ブレイク `{_fmt_num(bo_score, '.1f')}` / "
@@ -1365,6 +1480,10 @@ def _render_stock_detail_block(
         f"ATR14 `{_fmt_yen(item.atr14)}` ({_fmt_pct(item.atr14_pct, signed=False)}) | "
         f"出来高倍率 `{_fmt_num(item.volume_ratio, '.2f', 'x')}`"
     )
+    lines.append(
+        f"- **4区分・推奨ポジション**: `{sizing_label}` | 必要資金 `{_fmt_yen(req_cap_val)}`"
+    )
+    _append_primary_status_line()
 
     # 相対評価・財務詳細
     fin = item.financial_detail

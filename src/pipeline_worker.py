@@ -44,21 +44,42 @@ def _slice_score_inputs(
     feature_sets: List[FeatureSetModel],
     ohlcv_slice: List[OhlcvModel],
     indicator_slice: List[IndicatorSetModel],
+    lookback_bars: int = 120,
 ) -> Tuple[List[OhlcvModel], List[IndicatorSetModel]]:
     """
-    親プロセスでのスコア計算に必要な日付分のみの OHLCV / 指標レコードを抽出する
-    （プロセス間通信の pickle 転送量を最小化するため）。
+    親プロセスでのスコア計算（売り圧力・出来高倍率・高値圏失速・直近戻り高値120本等）に必要な
+    直近 lookback_bars 本＋対象日付分の OHLCV / 指標レコードを抽出する
+    （逐次実行との完全一致を保ちつつ先読みバイアスを完全に遮断するため）。
     """
-    target_dates = {normalize_bar_date(fs.date) for fs in feature_sets}
+    target_dates = [normalize_bar_date(fs.date) for fs in feature_sets]
     if not target_dates:
         return [], []
-    score_ohlcv = [
-        b for b in ohlcv_slice if normalize_bar_date(b.date) in target_dates
-    ]
-    score_indicators = [
-        ind for ind in indicator_slice if normalize_bar_date(ind.date) in target_dates
-    ]
-    return score_ohlcv, score_indicators
+    min_target = min(target_dates)
+    max_target = max(target_dates)
+
+    def _select(items: List[Any]) -> List[Any]:
+        prior = sorted(
+            [it for it in items if normalize_bar_date(it.date) < min_target],
+            key=lambda it: normalize_bar_date(it.date),
+        )
+        if lookback_bars > 0:
+            prior = prior[-lookback_bars:]
+        in_range = [
+            it
+            for it in items
+            if min_target <= normalize_bar_date(it.date) <= max_target
+        ]
+        seen: set[date] = set()
+        merged: List[Any] = []
+        for it in prior + in_range:
+            dt = normalize_bar_date(it.date)
+            if dt not in seen:
+                seen.add(dt)
+                merged.append(it)
+        merged.sort(key=lambda it: normalize_bar_date(it.date))
+        return merged
+
+    return _select(ohlcv_slice), _select(indicator_slice)
 
 
 def init_pipeline_worker(
@@ -193,23 +214,86 @@ def evaluate_single_symbol(
                 "phase_timings": phase_timings,
             }
 
-        # 流動性フィルタ（有効時）
+        def _fetch_financial(latest_close_val: float) -> Optional[FinancialModel]:
+            effective_allow_download = False if read_only else allow_irbank_download
+            fin_kwargs: Dict[str, Any] = {
+                "allow_download": effective_allow_download,
+                "latest_close": latest_close_val,
+            }
+            if read_only:
+                fin_kwargs["read_only"] = True
+            if as_of_date is not None:
+                return financial_collector_fn(
+                    symbol,
+                    fiscal_year=effective_fiscal_year,
+                    as_of_date=as_of_date,
+                    **fin_kwargs,
+                )
+            return financial_collector_fn(
+                symbol,
+                effective_fiscal_year,
+                **fin_kwargs,
+            )
+
+        # 流動性・価格帯・低位品質・ATRフィルタ（有効時）
+        entry_exclusion_reasons: List[str] = []
         if should_check_liquidity:
             t_liq = time.perf_counter()
-            passed_liquidity = pre_screener.check_liquidity(
-                analysis_ohlcv,
-                as_of_date=as_of_date,
-                criteria=config.pre_screening,
+            base_liq_ok, entry_exclusion_reasons = (
+                pre_screener.evaluate_liquidity_and_quality_reasons(
+                    analysis_ohlcv,
+                    as_of_date=as_of_date,
+                    criteria=config.pre_screening,
+                )
             )
             phase_timings["liquidity_filter"] = time.perf_counter() - t_liq
-            if not passed_liquidity:
+            if not base_liq_ok:
                 if verbose:
-                    print(f"  スキップ: {symbol} は流動性基準を満たしませんでした。")
+                    print(f"  スキップ: {symbol} は基本流動性基準を満たしませんでした。")
                 return {
                     "symbol": symbol,
                     "ok": False,
+                    "eligible_for_screening": False,
                     "skipped_reason": "failed_liquidity",
+                    "entry_exclusion_reasons": entry_exclusion_reasons,
                     "error": None,
+                    "phase_timings": phase_timings,
+                }
+            if entry_exclusion_reasons:
+                # MarketContext 有効時（skip_score_calculation=True）のみ軽量スナップショットを抽出する
+                financial_data = None
+                market_snapshot = None
+                if skip_score_calculation:
+                    t_fin = time.perf_counter()
+                    financial_data = _fetch_financial(analysis_ohlcv[-1].close)
+                    phase_timings["financial_collection"] = time.perf_counter() - t_fin
+                    market_snapshot = extract_symbol_market_snapshot(
+                        symbol=symbol,
+                        ohlcv_slice=analysis_ohlcv,
+                        indicator_slice=None,
+                        financial_data=financial_data,
+                        config=config.market_context,
+                    )
+                if verbose:
+                    print(
+                        f"  除外(母集団スナップショットのみ保持): {symbol} "
+                        f"理由={', '.join(entry_exclusion_reasons)}"
+                    )
+                return {
+                    "symbol": symbol,
+                    "ok": True,
+                    "eligible_for_screening": False,
+                    "skipped_reason": "failed_entry_filter",
+                    "entry_exclusion_reasons": entry_exclusion_reasons,
+                    "error": None,
+                    "feature_sets": [],
+                    "pattern_sets": [],
+                    "score_results": [],
+                    "financial_data": financial_data,
+                    "eval_ohlcv": None,
+                    "market_snapshot": market_snapshot,
+                    "score_ohlcv": [],
+                    "score_indicators": [],
                     "phase_timings": phase_timings,
                 }
 
@@ -218,27 +302,7 @@ def evaluate_single_symbol(
 
         # 2. 財務データ収集（既取得終値を渡して内部の重複 OHLCV 取得を抑止）
         t_fin = time.perf_counter()
-        latest_close = analysis_ohlcv[-1].close
-        effective_allow_download = False if read_only else allow_irbank_download
-        fin_kwargs: Dict[str, Any] = {
-            "allow_download": effective_allow_download,
-            "latest_close": latest_close,
-        }
-        if read_only:
-            fin_kwargs["read_only"] = True
-        if as_of_date is not None:
-            financial_data = financial_collector_fn(
-                symbol,
-                fiscal_year=effective_fiscal_year,
-                as_of_date=as_of_date,
-                **fin_kwargs,
-            )
-        else:
-            financial_data = financial_collector_fn(
-                symbol,
-                effective_fiscal_year,
-                **fin_kwargs,
-            )
+        financial_data = _fetch_financial(analysis_ohlcv[-1].close)
         phase_timings["financial_collection"] = time.perf_counter() - t_fin
 
         if verbose:
@@ -303,12 +367,13 @@ def evaluate_single_symbol(
             config=config.market_context,
         )
 
+        score_lookback = max(120, int(config.strategy_score.selling_pressure_lookback_days) + 25)
         score_ohlcv: List[OhlcvModel] = []
         score_indicators: List[IndicatorSetModel] = []
         if skip_score_calculation:
             score_results: List[ScoreResultModel] = []
             score_ohlcv, score_indicators = _slice_score_inputs(
-                feature_sets, analysis_ohlcv, indicator_sets
+                feature_sets, analysis_ohlcv, indicator_sets, lookback_bars=score_lookback
             )
         else:
             t_score = time.perf_counter()
@@ -327,7 +392,9 @@ def evaluate_single_symbol(
         return {
             "symbol": symbol,
             "ok": True,
+            "eligible_for_screening": True,
             "skipped_reason": None,
+            "entry_exclusion_reasons": [],
             "error": None,
             "feature_sets": feature_sets,
             "pattern_sets": pattern_sets,
@@ -492,13 +559,20 @@ def evaluate_symbol_across_dates(
             if not slice_ohlcv:
                 continue
 
+            eligible_for_screening = True
+            entry_exclusion_reasons: List[str] = []
             if should_check_liquidity:
-                if not pre_screener.check_liquidity(
-                    slice_ohlcv,
-                    as_of_date=d,
-                    criteria=config.pre_screening,
-                ):
+                base_liq_ok, entry_exclusion_reasons = (
+                    pre_screener.evaluate_liquidity_and_quality_reasons(
+                        slice_ohlcv,
+                        as_of_date=d,
+                        criteria=config.pre_screening,
+                    )
+                )
+                if not base_liq_ok:
                     continue
+                if entry_exclusion_reasons:
+                    eligible_for_screening = False
 
             fiscal_year_d = fiscal_year if fiscal_year is not None else d.year
             latest_close = slice_ohlcv[-1].close
@@ -510,6 +584,31 @@ def evaluate_symbol_across_dates(
             }
             if read_only:
                 fin_kwargs["read_only"] = True
+            if not eligible_for_screening:
+                financial_data = None
+                market_snapshot = None
+                if skip_score_calculation:
+                    financial_data = financial_collector_fn(symbol, **fin_kwargs)
+                    market_snapshot = extract_symbol_market_snapshot(
+                        symbol=symbol,
+                        ohlcv_slice=slice_ohlcv,
+                        indicator_slice=slice_ind,
+                        financial_data=financial_data,
+                        config=config.market_context,
+                    )
+                per_date_outputs[d] = {
+                    "eligible_for_screening": False,
+                    "entry_exclusion_reasons": entry_exclusion_reasons,
+                    "feature_sets": [],
+                    "pattern_sets": [],
+                    "score_results": [],
+                    "financial_data": financial_data,
+                    "market_snapshot": market_snapshot,
+                    "score_ohlcv": [],
+                    "score_indicators": [],
+                }
+                continue
+
             financial_data = financial_collector_fn(symbol, **fin_kwargs)
 
             date_cache_suffix = f"asof_{d.isoformat()}"
@@ -543,12 +642,13 @@ def evaluate_symbol_across_dates(
                 config=config.market_context,
             )
 
+            score_lookback = max(120, int(config.strategy_score.selling_pressure_lookback_days) + 25)
             score_ohlcv: List[OhlcvModel] = []
             score_indicators: List[IndicatorSetModel] = []
             if skip_score_calculation:
                 score_results: List[ScoreResultModel] = []
                 score_ohlcv, score_indicators = _slice_score_inputs(
-                    feature_sets, slice_ohlcv, slice_ind
+                    feature_sets, slice_ohlcv, slice_ind, lookback_bars=score_lookback
                 )
             else:
                 score_results = score_calc_fn(
@@ -561,6 +661,8 @@ def evaluate_symbol_across_dates(
                 )
 
             per_date_outputs[d] = {
+                "eligible_for_screening": True,
+                "entry_exclusion_reasons": [],
                 "feature_sets": feature_sets,
                 "pattern_sets": pattern_sets,
                 "score_results": score_results,
