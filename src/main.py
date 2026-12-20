@@ -10,6 +10,7 @@ import re
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+import unicodedata
 
 from src.common.logger import get_logger, project_log_level
 from src.common.progress import ProgressTracker
@@ -24,6 +25,10 @@ from src.data_collector.collector import (
     prefetch_ohlcv_batch,
 )
 from src.data_collector.master import MasterManager
+from src.data_collector.watch_sheet import (
+    DEFAULT_WATCH_SHEET_STATUSES,
+    fetch_watch_symbols_from_drive_sheet,
+)
 from src.evaluator.evaluator import ForwardReturnEvaluator
 import src.feature_engine  # 特徴量クラスをインポートしてレジストリに登録させる
 from src.feature_engine.manager import FeatureManager, calculate_features
@@ -289,6 +294,44 @@ def _resolve_watch_symbols(
     return resolved
 
 
+def _resolve_watch_sheet_id(
+    cli_sheet_id: Optional[str],
+    config_sheet_id: Optional[str],
+) -> Optional[str]:
+    """管理台帳スプレッドシートIDを CLI > YAML設定 > 環境変数 の優先順位で解決する。"""
+    for candidate in (
+        cli_sheet_id,
+        config_sheet_id,
+        os.environ.get("GOOGLE_DRIVE_WATCH_SHEET_ID"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _resolve_watch_sheet_statuses(
+    cli_statuses: Optional[Sequence[str]],
+    config_statuses: Sequence[str],
+) -> List[str]:
+    """
+    管理台帳の対象ステータスを CLI > YAML設定 > デフォルト の優先順位で解決し、
+    NFKC 正規化・分割・重複排除して返す。空指定のみの場合はデフォルトへフォールバックする。
+    """
+    raw = cli_statuses if cli_statuses is not None else config_statuses
+    resolved: List[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        normalized_item = unicodedata.normalize("NFKC", str(item))
+        for token in re.split(r"[\s,、]+", normalized_item):
+            norm = token.strip()
+            if norm and norm not in seen:
+                seen.add(norm)
+                resolved.append(norm)
+    if resolved:
+        return resolved
+    return list(DEFAULT_WATCH_SHEET_STATUSES)
+
+
 def _resolve_brief_drive_folder_id(
     cli_folder_id: Optional[str],
     config_folder_id: Optional[str],
@@ -551,6 +594,9 @@ def run_full_pipeline(
     parallel_min_symbols: int = DEFAULT_PARALLEL_MIN_SYMBOLS,
     verbose: bool = False,
     watch_symbols: Optional[List[str]] = None,
+    watch_sheet_id: Optional[str] = None,
+    watch_sheet_statuses: Optional[Sequence[str]] = None,
+    strict_watch_sheet: bool = False,
     gemini_brief: bool = False,
     brief_copy_dir: Optional[str] = None,
     brief_drive_folder_id: Optional[str] = None,
@@ -716,8 +762,30 @@ def run_full_pipeline(
         ):
             effective_formats.append("gemini")
 
-        resolved_watch_symbols = _resolve_watch_symbols(
+        manual_watch_symbols = _resolve_watch_symbols(
             watch_symbols, config.output.watch_symbols
+        )
+        sheet_watch_symbols: List[str] = []
+        resolved_watch_sheet_id = _resolve_watch_sheet_id(
+            watch_sheet_id, config.output.watch_sheet_id
+        )
+        if export_reports and enable_gemini_brief and resolved_watch_sheet_id:
+            resolved_sheet_statuses = _resolve_watch_sheet_statuses(
+                watch_sheet_statuses, config.output.watch_sheet_statuses
+            )
+            try:
+                sheet_watch_symbols = fetch_watch_symbols_from_drive_sheet(
+                    resolved_watch_sheet_id,
+                    target_statuses=resolved_sheet_statuses,
+                )
+            except Exception as e:
+                if strict_watch_sheet:
+                    raise
+                logger.warning(
+                    f"管理台帳スプレッドシートからの監視銘柄取得に失敗したためスキップします: {e}"
+                )
+        resolved_watch_symbols = _merge_unique_symbols(
+            manual_watch_symbols, sheet_watch_symbols
         )
         prefetch_targets = (
             _merge_unique_symbols(target_symbols, resolved_watch_symbols)
@@ -1632,6 +1700,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="継続評価対象の既存監視銘柄コード（例: 7203.T 6758.T）",
     )
     parser.add_argument(
+        "--watch-sheet-id",
+        type=str,
+        default=None,
+        help="監視銘柄を読み込む管理台帳スプレッドシート ID（未指定時は設定または環境変数 GOOGLE_DRIVE_WATCH_SHEET_ID を参照）",
+    )
+    parser.add_argument(
+        "--watch-sheet-statuses",
+        nargs="+",
+        default=None,
+        help="管理台帳から抽出する対象ステータス（空白/カンマ区切り、例: 発注予定 監視中）",
+    )
+    parser.add_argument(
+        "--strict-watch-sheet",
+        action="store_true",
+        help="管理台帳スプレッドシートの取得・解析失敗時に警告続行せず終了コード 1 で失敗させる",
+    )
+    parser.add_argument(
         "--use-pre-screening",
         action="store_true",
         help="--symbols 指定時にも事前スクリーニングフィルタを適用する",
@@ -1726,6 +1811,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             workers=args.workers,
             verbose=args.verbose,
             watch_symbols=args.watch_symbols,
+            watch_sheet_id=args.watch_sheet_id,
+            watch_sheet_statuses=args.watch_sheet_statuses,
+            strict_watch_sheet=args.strict_watch_sheet,
             gemini_brief=args.gemini_brief,
             brief_copy_dir=args.brief_copy_dir,
             brief_drive_folder_id=args.brief_drive_folder_id,

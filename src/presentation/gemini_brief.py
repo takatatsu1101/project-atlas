@@ -306,20 +306,22 @@ class GoogleDriveBriefDelivery:
         client_id: str,
         client_secret: str,
         refresh_token: str,
-        folder_id: str,
+        folder_id: Optional[str] = None,
         *,
+        require_folder_id: bool = True,
         timeout: float = 30.0,
         max_retries: int = 3,
         backoff_base: float = 1.0,
         session: Optional[requests.Session] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
     ):
-        required_fields = (
+        required_fields: List[Tuple[str, Any]] = [
             ("client_id", client_id),
             ("client_secret", client_secret),
             ("refresh_token", refresh_token),
-            ("folder_id", folder_id),
-        )
+        ]
+        if require_folder_id:
+            required_fields.append(("folder_id", folder_id))
         empty_names = [
             name
             for name, raw in required_fields
@@ -350,18 +352,28 @@ class GoogleDriveBriefDelivery:
         self.client_id = client_id.strip()
         self.client_secret = client_secret.strip()
         self.refresh_token = refresh_token.strip()
-        self.folder_id = folder_id.strip()
+        self.folder_id = folder_id.strip() if isinstance(folder_id, str) else ""
         self.timeout = float(timeout)
         self.max_retries = max_retries
         self.backoff_base = float(backoff_base)
         self._session = session
         self._sleep_fn = sleep_fn or time.sleep
 
+    def _require_folder_id(self) -> str:
+        """フォルダ指定が必須の操作前に folder_id の非空を検証して返す。"""
+        if not self.folder_id:
+            raise ValueError(
+                "Google Drive 操作に必要な folder_id が未設定または空です。"
+            )
+        return self.folder_id
+
     @classmethod
     def from_env(
         cls,
         folder_id: Optional[str] = None,
         environ: Optional[Mapping[str, str]] = None,
+        *,
+        require_folder_id: bool = True,
         **kwargs: Any,
     ) -> "GoogleDriveBriefDelivery":
         """環境変数（GOOGLE_DRIVE_*）から設定を読み込み、GoogleDriveBriefDelivery を生成する。"""
@@ -375,16 +387,14 @@ class GoogleDriveBriefDelivery:
         client_secret = str(env.get(cls._ENV_VAR_CLIENT_SECRET, "") or "").strip()
         refresh_token = str(env.get(cls._ENV_VAR_REFRESH_TOKEN, "") or "").strip()
 
-        missing_vars = [
-            env_name
-            for env_name, val in (
-                (cls._ENV_VAR_CLIENT_ID, client_id),
-                (cls._ENV_VAR_CLIENT_SECRET, client_secret),
-                (cls._ENV_VAR_REFRESH_TOKEN, refresh_token),
-                (cls._ENV_VAR_FOLDER_ID, resolved_folder),
-            )
-            if not val
+        required_pairs: List[Tuple[str, str]] = [
+            (cls._ENV_VAR_CLIENT_ID, client_id),
+            (cls._ENV_VAR_CLIENT_SECRET, client_secret),
+            (cls._ENV_VAR_REFRESH_TOKEN, refresh_token),
         ]
+        if require_folder_id:
+            required_pairs.append((cls._ENV_VAR_FOLDER_ID, resolved_folder))
+        missing_vars = [env_name for env_name, val in required_pairs if not val]
         if missing_vars:
             raise ValueError(
                 f"Google Drive 配信に必要な環境変数が未設定です: {', '.join(missing_vars)}"
@@ -394,7 +404,8 @@ class GoogleDriveBriefDelivery:
             client_id=client_id,
             client_secret=client_secret,
             refresh_token=refresh_token,
-            folder_id=resolved_folder,
+            folder_id=resolved_folder or None,
+            require_folder_id=require_folder_id,
             **kwargs,
         )
 
@@ -498,8 +509,9 @@ class GoogleDriveBriefDelivery:
         file_name: str,
     ) -> Optional[str]:
         """指定フォルダ配下から未削除の同名ファイルを検索し、存在すれば最新更新の fileId を返す。"""
+        folder_id = self._require_folder_id()
         escaped_name = _escape_drive_query_literal(file_name)
-        escaped_folder = _escape_drive_query_literal(self.folder_id)
+        escaped_folder = _escape_drive_query_literal(folder_id)
         query = f"name = '{escaped_name}' and '{escaped_folder}' in parents and trashed = false"
         resp = self._request_with_retry(
             session,
@@ -555,9 +567,10 @@ class GoogleDriveBriefDelivery:
             url = f"{self._UPLOAD_URL}/{quote(existing_file_id, safe='')}"
             operation = f"ファイル上書き更新({src_path.name})"
         else:
+            folder_id = self._require_folder_id()
             metadata = {
                 "name": src_path.name,
-                "parents": [self.folder_id],
+                "parents": [folder_id],
                 "mimeType": mime_type,
             }
             method = "POST"
@@ -635,6 +648,7 @@ class GoogleDriveBriefDelivery:
         clean_name = str(file_name or "").strip()
         if not clean_name:
             raise ValueError("ダウンロード対象の file_name を指定してください。")
+        self._require_folder_id()
 
         target_path = Path(dest_path)
         with self._session_context() as session:
@@ -667,8 +681,40 @@ class GoogleDriveBriefDelivery:
         )
         return target_path
 
+    def export_file_text(self, file_id: str, mime_type: str = "text/csv") -> str:
+        """
+        Google Workspace ファイル（スプレッドシート等）を指定 MIME タイプでエクスポートし、
+        UTF-8 文字列（BOM 除去済み）として返す。
+        """
+        clean_file_id = str(file_id or "").strip()
+        if not clean_file_id:
+            raise ValueError("エクスポート対象の file_id を指定してください。")
+        clean_mime = str(mime_type or "").strip()
+        if not clean_mime:
+            raise ValueError("エクスポート対象の mime_type を指定してください。")
+
+        url = f"{self._FILES_URL}/{quote(clean_file_id, safe='')}/export"
+        with self._session_context() as session:
+            access_token = self._fetch_access_token(session)
+            resp = self._request_with_retry(
+                session,
+                "GET",
+                url,
+                operation="ファイルエクスポート",
+                extra_secrets=(access_token, clean_file_id),
+                headers={"Authorization": f"Bearer {access_token}"},
+                params={"mimeType": clean_mime},
+            )
+        try:
+            return resp.content.decode("utf-8-sig")
+        except UnicodeDecodeError as e:
+            raise GoogleDriveDeliveryError(
+                "Google Drive エクスポート応答の UTF-8 デコードに失敗しました。"
+            ) from e
+
     def upload_single_file(self, src_path: Union[str, Path]) -> str:
         """単一ファイルを指定 Google ドライブフォルダへ新規作成または上書き更新し、fileId を返す。"""
+        self._require_folder_id()
         target = Path(src_path)
         if not target.is_file():
             raise FileNotFoundError(
@@ -696,6 +742,7 @@ class GoogleDriveBriefDelivery:
         ]
         if not target_files:
             return {}
+        self._require_folder_id()
 
         delivered: Dict[str, DeliveryTarget] = {}
         with self._session_context() as session:

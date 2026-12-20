@@ -31,6 +31,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_watch_sheet:
+        description: '管理台帳スプレッドシートからの監視銘柄自動取得をスキップするか'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -78,12 +83,14 @@ jobs:
           GOOGLE_DRIVE_CLIENT_SECRET: ${{ secrets.GOOGLE_DRIVE_CLIENT_SECRET }}
           GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
           GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+          GOOGLE_DRIVE_WATCH_SHEET_ID: ${{ secrets.GOOGLE_DRIVE_WATCH_SHEET_ID }}
           VAR_WATCH_SYMBOLS: ${{ vars.WATCH_SYMBOLS }}
           INPUT_WATCH_SYMBOLS: ${{ inputs.watch_symbols }}
           INPUT_AS_OF_DATE: ${{ inputs.as_of_date }}
           INPUT_UPDATE_MASTER: ${{ inputs.update_master }}
           INPUT_REFRESH_FINANCIAL: ${{ inputs.refresh_financial_from_drive }}
           INPUT_SKIP_DRIVE_UPLOAD: ${{ inputs.skip_drive_upload }}
+          INPUT_SKIP_WATCH_SHEET: ${{ inputs.skip_watch_sheet }}
         run: |
           set -euo pipefail
           mkdir -p data/price data/financial data/master output
@@ -126,6 +133,16 @@ jobs:
           fi
           if [ -n "${EFFECTIVE_WATCH}" ]; then
             ARGS+=(--watch-symbols "${EFFECTIVE_WATCH}")
+          fi
+
+          # 管理台帳スプレッドシートからの監視銘柄自動取得（設定済みかつ skip_watch_sheet=false の場合）
+          if [ "${INPUT_SKIP_WATCH_SHEET:-false}" = "true" ]; then
+            unset GOOGLE_DRIVE_WATCH_SHEET_ID
+          else
+            WATCH_SHEET_ID_TRIMMED="$(printf '%s' "${GOOGLE_DRIVE_WATCH_SHEET_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "${WATCH_SHEET_ID_TRIMMED}" ]; then
+              ARGS+=(--watch-sheet-id="${WATCH_SHEET_ID_TRIMMED}")
+            fi
           fi
 
           EFFECTIVE_AS_OF="$(printf '%s' "${INPUT_AS_OF_DATE:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
