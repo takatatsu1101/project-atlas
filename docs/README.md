@@ -31,6 +31,7 @@ Project Atlas は、スイングトレード向けの株式分析支援システ
 - [スコアリング仕様](specifications/scoreing.md)
 - [GitHub Actions 定期実行・Google Drive 連携仕様](specifications/github_actions_drive_sync.md)
 - [推奨銘柄チャートビューアー・ボリンジャーバンド仕様・設計書](specifications/chart_viewer.md)
+- [管理台帳スプレッドシート監視銘柄自動同期仕様](specifications/watch_sheet_sync.md)
 
 ### ③ 設計（Design）
 「どのように」システムを構築し、各モジュールを実装するかを定義しています。
