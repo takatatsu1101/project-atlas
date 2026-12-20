@@ -25,8 +25,17 @@ pre_screening:
   min_avg_trading_value: 3000000000.0
   # 最低平均出来高（株、未設定時は null）
   min_avg_volume: null
-  # 株価上限（円、1単元50万円以下 = 5,000円以下）
+  # 株価下限・上限（円、下限500円・上限5,000円 = 1単元50万円以下）
+  min_close: 500.0
   max_close: 5000.0
+  # 500〜999円帯の品質ガード（売買代金50億円以上・ATR14 2.0〜4.0%）
+  low_price_upper_bound: 1000.0
+  low_price_min_avg_trading_value: 5000000000.0
+  low_price_min_atr_pct: 2.0
+  low_price_max_atr_pct: 4.0
+  # 1,000〜5,000円帯（通常帯）の ATR14(%) 足切り（1.2〜4.5%）
+  min_atr_pct: 1.2
+  max_atr_pct: 4.5
 
 # 2. 戦略スコア設定（S002_StrategyScore: 3段階ゲート＆2戦略スコアリング）
 strategy_score:
@@ -35,7 +44,7 @@ strategy_score:
   gate1_failed_cap: 35.0
   double_top_penalty_threshold: 40.0
   double_top_high_confidence_threshold: 70.0
-  double_top_penalty_factor: 0.45
+  double_top_penalty_factor: 0.35
   double_top_high_confidence_cap: 40.0
   extreme_volatility_threshold: 90.0
   extreme_volatility_penalty: 20.0
@@ -78,6 +87,37 @@ strategy_score:
   fundamental_weight_f005: 0.05
   fundamental_weight_f006: 0.15
   require_core_features: true
+  # 通常帯（1,000円以上）の ATR 高め軽微減点（3.5%超〜4.5%以下）
+  atr_elevated_price_floor: 1000.0
+  atr_elevated_min_pct: 3.5
+  atr_elevated_max_pct: 4.5
+  atr_elevated_penalty: 4.0
+  # 直近5営業日以内の売り圧力ガード（前日比 -3.0%以下 かつ 出来高倍率 1.2x以上）
+  selling_pressure_lookback_days: 5
+  selling_pressure_drop_pct: -3.0
+  selling_pressure_volume_ratio: 1.2
+  selling_pressure_mode: "exclude"
+  selling_pressure_penalty: 20.0
+  today_bearish_volume_ratio: 1.2
+  today_bearish_volume_penalty: 8.0
+  # 高値圏失速ガード（60日安値比 or SMA200比 >= +20% かつ SMA25 5日傾き <= 0%）
+  high_zone_stall_gain_pct: 20.0
+  high_zone_stall_max_sma25_slope_pct: 0.0
+  high_zone_stall_mode: "penalty"
+  high_zone_stall_penalty: 15.0
+  # 上値余地不足減点（pullback 戦略専用）
+  pullback_min_upside_pct: 4.5
+  pullback_low_upside_penalty: 12.0
+  # 業種モメンタム下位ガード（neutral/bullish は除外、bearish のみ軽微減点）
+  weak_sector_momentum_threshold: 30.0
+  weak_sector_above_sma25_threshold: 0.25
+  weak_sector_mode: "exclude"
+  weak_sector_penalty: 15.0
+  weak_sector_bearish_penalty: 3.0
+  # ブレイクアウト整合性ガード（続落・当日下落陰線・薄商いの誤採用抑止）
+  breakout_block_consecutive_down_days: 2
+  breakout_block_bearish_down_day: true
+  breakout_min_volume_ratio: 0.8
 
 # 3. スクリーナー抽出設定（ScreeningCriteria）
 screener:
@@ -117,10 +157,14 @@ output:
   gemini_brief_latest_name: "gemini_brief_latest.md"
   # 継続評価対象の監視銘柄コード一覧（CLI --watch-symbols 指定時はそちらが優先）
   watch_symbols: []
+  # 監視銘柄リストファイルパス（JSON配列 / {"symbols": [...]} / テキスト・CSV）。
+  # ※ watch_symbols / watch_file / watch_sheet_id は最終的に重複排除して和集合マージされます。
+  watch_file: null
   # 管理台帳スプレッドシート ID（環境変数 GOOGLE_DRIVE_WATCH_SHEET_ID または --watch-sheet-id で指定推奨）
   watch_sheet_id: null
   # 管理台帳スプレッドシートから抽出する対象ステータス
   watch_sheet_statuses:
+    - "保有中"
     - "発注予定"
     - "監視中"
 
@@ -137,7 +181,7 @@ market_context:
   enabled: true
   benchmark_symbol: "1306.T"
   min_universe_size: 20
-  min_sector_size: 5
+  min_sector_size: 2
   rs_lookback_short: 20
   rs_lookback_medium: 60
   rs_lookback_long: 120
@@ -151,6 +195,6 @@ market_context:
   breakout_bearish_score_penalty: 6.0
   pullback_rs_positive_factor: 0.3
   rs_adjustment_max: 4.5
-  sector_momentum_adjustment_max: 2.5
+  sector_momentum_adjustment_max: 5.5
   relative_valuation_adjustment_max: 5.5
-  total_adjustment_cap: 10.0
+  total_adjustment_cap: 12.0

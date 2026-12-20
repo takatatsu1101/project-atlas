@@ -3,6 +3,7 @@ from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
+import json
 import logging
 import os
 from pathlib import Path
@@ -347,6 +348,59 @@ def _resolve_brief_drive_folder_id(
     return None
 
 
+def _load_watch_symbols_from_file(file_path: Union[str, Path]) -> List[str]:
+    """
+    監視銘柄リストファイル（JSON または テキスト/CSV）を読み込み、
+    重複排除・正規化されたティッカーリストを返す。
+    - JSON: 配列 ["7203", 6758] または辞書 {"symbols": [...]} / {"watch_symbols": [...]}
+    - テキスト/CSV: 1行1コード・カンマ/空白/読点区切り・'#' 行コメント対応
+    """
+    path = Path(file_path).expanduser()
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"監視銘柄ファイルが見つかりません: {path}")
+
+    raw_text = path.read_text(encoding="utf-8").lstrip("\ufeff")
+    tokens: List[str] = []
+
+    if path.suffix.lower() == ".json":
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"監視銘柄 JSON ファイルの構文が不正です: {path} ({e.msg})") from e
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            if isinstance(payload.get("watch_symbols"), list):
+                items = payload["watch_symbols"]
+            elif isinstance(payload.get("symbols"), list):
+                items = payload["symbols"]
+            else:
+                raise ValueError(
+                    f"監視銘柄 JSON ファイルは配列または symbols/watch_symbols キーを持つ辞書である必要があります: {path}"
+                )
+        else:
+            raise ValueError(
+                f"監視銘柄 JSON ファイルのトップレベル形式が不正です: {path}"
+            )
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                tokens.append(item.strip())
+            elif isinstance(item, int) and not isinstance(item, bool):
+                tokens.append(str(item))
+            else:
+                logger.warning(f"監視銘柄 JSON ファイルの不正な要素をスキップします: {item!r}")
+    else:
+        for line in raw_text.splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
+            for part in re.split(r"[\s,、]+", stripped):
+                if part.strip():
+                    tokens.append(part.strip())
+
+    return _resolve_watch_symbols(tokens, ())
+
+
 def _merge_unique_symbols(*symbol_lists: Sequence[str]) -> List[str]:
     merged: List[str] = []
     seen: set[str] = set()
@@ -384,12 +438,32 @@ def _build_gemini_brief_items(
     should_use_market_context: bool,
     sequential_feature_calc: Callable[..., List[FeatureSetModel]],
     verbose: bool,
+    passed_primary_symbols: Optional[set[str]] = None,
+    screener_instance: Optional[Screener] = None,
+    apply_universe_filter: bool = True,
+    apply_liquidity_filter: bool = True,
+    target_symbols_set: Optional[set[str]] = None,
 ) -> Tuple[List[GeminiStockBriefData], List[GeminiStockBriefData]]:
     """
     上位抽出候補および既存監視銘柄の Gemini ブリーフ用判断材料を構築する。
-    監視銘柄が1次スクリーニング対象外・フィルタ落ちの場合は、ユニバース統計に影響を与えずに個別評価する。
+    監視銘柄が1次スクリーニング対象外・フィルタ落ちの場合は、ユニバース統計に影響を与えずに個別評価し、
+    1次スクリーニング通過有無と除外理由タグを併記する。
     """
     brief_as_of = as_of_date or analysis_end
+    passed_set = passed_primary_symbols if passed_primary_symbols is not None else {
+        r.symbol for r in overall_ranking
+    }
+    scr = screener_instance or Screener()
+
+    def _dedup_reasons(seq: Sequence[str]) -> List[str]:
+        out: List[str] = []
+        seen: set[str] = set()
+        for r in seq:
+            cleaned = str(r).strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+        return out
 
     def _collect_brief_ohlcv_and_indicators(
         sym: str,
@@ -424,6 +498,7 @@ def _build_gemini_brief_items(
                     market_context=market_context,
                     as_of_date=brief_as_of,
                     is_watch_symbol=False,
+                    passed_primary_screening=True,
                 )
             )
         except Exception as e:
@@ -443,6 +518,12 @@ def _build_gemini_brief_items(
             w_features = all_feature_sets
             w_patterns = all_pattern_sets
             w_financial_map = financial_map
+            w_master = (
+                master_map.get(wsym)
+                or master_map.get(wsym.upper())
+                or master_map.get(wsym.split(".")[0])
+                or master_map.get(wsym.split(".")[0].upper())
+            )
 
             if score_obj is None:
                 # 対象外または事前/流動性フィルタ除外の監視銘柄を個別評価（流動性フィルタはスキップ）
@@ -472,13 +553,12 @@ def _build_gemini_brief_items(
                     skip_score_calculation=should_use_market_context,
                 )
                 if not eval_res.get("ok"):
-                    master = master_map.get(wsym) or master_map.get(wsym.split(".")[0])
                     fallback_res = AnalysisResultModel(
                         rank=0,
                         symbol=wsym,
-                        company_name=(master.name or wsym) if master else wsym,
-                        market=(master.market or "") if master else "",
-                        sector=(master.sector_33 or master.sector_17 or "") if master else "",
+                        company_name=(w_master.name or wsym) if w_master else wsym,
+                        market=(w_master.market or "") if w_master else "",
+                        sector=(w_master.sector_33 or w_master.sector_17 or "") if w_master else "",
                         date=brief_as_of,
                         total_score=0.0,
                         strategy_type="watch",
@@ -489,6 +569,8 @@ def _build_gemini_brief_items(
                             result=fallback_res,
                             is_watch_symbol=True,
                             data_missing=True,
+                            passed_primary_screening=False,
+                            exclusion_reasons=["データ取得不可"],
                         )
                     )
                     continue
@@ -517,29 +599,70 @@ def _build_gemini_brief_items(
                     )
                     score_obj = s_list_sorted[-1]
 
+            ohlcv_slice, inds = _collect_brief_ohlcv_and_indicators(wsym)
+            w_fin_obj = w_financial_map.get(wsym)
+
+            # 監視銘柄の1次通過有無と、実際のパイプライン経路に整合した除外理由タグを収集
+            watch_reasons: List[str] = []
+            if apply_universe_filter:
+                if w_master is not None:
+                    watch_reasons.extend(
+                        pre_screener.evaluate_universe_reasons(
+                            w_master, w_fin_obj, criteria=config.pre_screening
+                        )
+                    )
+                else:
+                    watch_reasons.append("マスタ未登録")
+            elif target_symbols_set is not None and wsym not in target_symbols_set:
+                watch_reasons.append("対象銘柄リスト外")
+
+            if not ohlcv_slice:
+                watch_reasons.append("OHLCVデータなし")
+            elif apply_liquidity_filter:
+                _, liq_reasons = pre_screener.evaluate_liquidity_and_quality_reasons(
+                    ohlcv_slice,
+                    as_of_date=brief_as_of,
+                    criteria=config.pre_screening,
+                )
+                watch_reasons.extend(liq_reasons)
+
+            if score_obj is not None:
+                watch_reasons.extend(
+                    scr.evaluate_rejection_reasons(
+                        score_obj,
+                        criteria=config.screener,
+                        market_context=market_context,
+                    )
+                )
+            else:
+                watch_reasons.append("スコア算出不可")
+
+            deduped_reasons = _dedup_reasons(watch_reasons)
+            passed_primary = (wsym in passed_set) and (len(deduped_reasons) == 0)
+
             if score_obj is None:
-                master = master_map.get(wsym) or master_map.get(wsym.split(".")[0])
                 fallback_res = AnalysisResultModel(
                     rank=0,
                     symbol=wsym,
-                    company_name=(master.name or wsym) if master else wsym,
-                    market=(master.market or "") if master else "",
-                    sector=(master.sector_33 or master.sector_17 or "") if master else "",
+                    company_name=(w_master.name or wsym) if w_master else wsym,
+                    market=(w_master.market or "") if w_master else "",
+                    sector=(w_master.sector_33 or w_master.sector_17 or "") if w_master else "",
                     date=brief_as_of,
                     total_score=0.0,
                     strategy_type="watch",
                     reasons=["スコア算出不可"],
                 )
-                ohlcv_slice, inds = _collect_brief_ohlcv_and_indicators(wsym)
                 watch_items.append(
                     build_gemini_stock_brief_data(
                         result=fallback_res,
                         ohlcv_list=ohlcv_slice,
                         indicator_sets=inds,
-                        financial_data=w_financial_map.get(wsym),
+                        financial_data=w_fin_obj,
                         market_context=market_context,
                         as_of_date=brief_as_of,
                         is_watch_symbol=True,
+                        passed_primary_screening=False,
+                        exclusion_reasons=deduped_reasons,
                     )
                 )
                 continue
@@ -555,16 +678,17 @@ def _build_gemini_brief_items(
             if not ranked_watch:
                 continue
             watch_analysis = ranked_watch[0]
-            ohlcv_slice, inds = _collect_brief_ohlcv_and_indicators(wsym)
             watch_items.append(
                 build_gemini_stock_brief_data(
                     result=watch_analysis,
                     ohlcv_list=ohlcv_slice,
                     indicator_sets=inds,
-                    financial_data=w_financial_map.get(wsym),
+                    financial_data=w_fin_obj,
                     market_context=market_context,
                     as_of_date=brief_as_of,
                     is_watch_symbol=True,
+                    passed_primary_screening=passed_primary,
+                    exclusion_reasons=deduped_reasons if not passed_primary else [],
                 )
             )
         except Exception as e:
@@ -594,6 +718,7 @@ def run_full_pipeline(
     parallel_min_symbols: int = DEFAULT_PARALLEL_MIN_SYMBOLS,
     verbose: bool = False,
     watch_symbols: Optional[List[str]] = None,
+    watch_file: Optional[str] = None,
     watch_sheet_id: Optional[str] = None,
     watch_sheet_statuses: Optional[Sequence[str]] = None,
     strict_watch_sheet: bool = False,
@@ -765,6 +890,14 @@ def run_full_pipeline(
         manual_watch_symbols = _resolve_watch_symbols(
             watch_symbols, config.output.watch_symbols
         )
+        file_watch_symbols: List[str] = []
+        resolved_watch_file = (
+            watch_file
+            if (isinstance(watch_file, str) and watch_file.strip())
+            else config.output.watch_file
+        )
+        if export_reports and enable_gemini_brief and resolved_watch_file:
+            file_watch_symbols = _load_watch_symbols_from_file(resolved_watch_file)
         sheet_watch_symbols: List[str] = []
         resolved_watch_sheet_id = _resolve_watch_sheet_id(
             watch_sheet_id, config.output.watch_sheet_id
@@ -785,7 +918,7 @@ def run_full_pipeline(
                     f"管理台帳スプレッドシートからの監視銘柄取得に失敗したためスキップします: {e}"
                 )
         resolved_watch_symbols = _merge_unique_symbols(
-            manual_watch_symbols, sheet_watch_symbols
+            manual_watch_symbols, file_watch_symbols, sheet_watch_symbols
         )
         prefetch_targets = (
             _merge_unique_symbols(target_symbols, resolved_watch_symbols)
@@ -898,13 +1031,16 @@ def run_full_pipeline(
             if not res.get("ok"):
                 continue
 
-            if res.get("eval_ohlcv") is not None:
-                eval_ohlcv_map[sym] = res["eval_ohlcv"]
-            if res.get("financial_data") is not None:
-                financial_map[sym] = res["financial_data"]
             if res.get("market_snapshot") is not None:
                 all_snapshots.append(res["market_snapshot"])
 
+            if not res.get("eligible_for_screening", True):
+                continue
+
+            if res.get("financial_data") is not None:
+                financial_map[sym] = res["financial_data"]
+            if res.get("eval_ohlcv") is not None:
+                eval_ohlcv_map[sym] = res["eval_ohlcv"]
             all_feature_sets.extend(res["feature_sets"])
             all_pattern_sets.extend(res["pattern_sets"])
             if should_use_market_context:
@@ -1034,6 +1170,7 @@ def run_full_pipeline(
             gemini_candidate_items: List[GeminiStockBriefData] = []
             gemini_watch_items: List[GeminiStockBriefData] = []
             if enable_gemini_brief:
+                passed_primary_symbols = {s.symbol for s in filtered_scores}
                 gemini_candidate_items, gemini_watch_items = _build_gemini_brief_items(
                     overall_ranking=overall_ranking,
                     watch_symbols=resolved_watch_symbols,
@@ -1060,6 +1197,11 @@ def run_full_pipeline(
                     should_use_market_context=should_use_market_context,
                     sequential_feature_calc=sequential_feature_calc,
                     verbose=verbose,
+                    passed_primary_symbols=passed_primary_symbols,
+                    screener_instance=screener_instance,
+                    apply_universe_filter=(symbols is None or use_pre_screening),
+                    apply_liquidity_filter=should_check_liquidity,
+                    target_symbols_set=set(target_symbols),
                 )
 
             brief_deliveries: List[BriefDeliveryBackend] = []
@@ -1410,11 +1552,13 @@ def run_batch_backtest(
                 d_out = sym_res["per_date_outputs"].get(d)
                 if d_out is None:
                     continue
+                if d_out.get("market_snapshot") is not None:
+                    date_snapshots[d].append(d_out["market_snapshot"])
+                if not d_out.get("eligible_for_screening", True):
+                    continue
                 date_processed_symbols[d].append(sym)
                 date_features[d].extend(d_out["feature_sets"])
                 date_patterns[d].extend(d_out["pattern_sets"])
-                if d_out.get("market_snapshot") is not None:
-                    date_snapshots[d].append(d_out["market_snapshot"])
                 if any_date_uses_market_context:
                     date_pending_scores[d].append(
                         {
@@ -1700,6 +1844,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="継続評価対象の既存監視銘柄コード（例: 7203.T 6758.T）",
     )
     parser.add_argument(
+        "--watch-file",
+        type=str,
+        default=None,
+        help="継続評価対象の監視銘柄リストファイルパス（JSON配列 / {\"symbols\": [...]} / テキスト・CSV）",
+    )
+    parser.add_argument(
         "--watch-sheet-id",
         type=str,
         default=None,
@@ -1811,6 +1961,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             workers=args.workers,
             verbose=args.verbose,
             watch_symbols=args.watch_symbols,
+            watch_file=args.watch_file,
             watch_sheet_id=args.watch_sheet_id,
             watch_sheet_statuses=args.watch_sheet_statuses,
             strict_watch_sheet=args.strict_watch_sheet,

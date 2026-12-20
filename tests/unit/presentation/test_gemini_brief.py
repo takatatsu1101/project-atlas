@@ -26,6 +26,7 @@ from src.presentation.gemini_brief import (
     _build_multipart_related_body,
     _escape_drive_query_literal,
     build_gemini_stock_brief_data,
+    compute_position_sizing_4tier,
     compute_recent_swing_levels,
     compute_volume_poc,
     export_gemini_brief,
@@ -1211,6 +1212,114 @@ class TestGoogleDriveBriefDelivery(unittest.TestCase):
         with self.assertRaises(GoogleDriveDeliveryError) as ctx_utf8:
             bad_utf8_delivery.export_file_text("secret_sheet_id_utf8")
         self.assertNotIn("secret_sheet_id_utf8", str(ctx_utf8.exception))
+
+
+class TestTier4AndBriefExtensions(unittest.TestCase):
+    def test_compute_position_sizing_4tier_boundaries(self):
+        """4区分ポジションサイジングの全境界値・小数・範囲外を検証する"""
+        cases = [
+            (499.0, None, None, "対象外", None),
+            (500.0, 600, "2分割", "600株（2分割）", 300_000.0),
+            (625.0, 600, "2分割", "600株（2分割）", 375_000.0),
+            (625.5, 400, "2分割", "400株（2分割）", 250_200.0),
+            (626.0, 400, "2分割", "400株（2分割）", 250_400.0),
+            (1250.0, 400, "2分割", "400株（2分割）", 500_000.0),
+            (1250.5, 200, "2分割", "200株（2分割）", 250_100.0),
+            (1251.0, 200, "2分割", "200株（2分割）", 250_200.0),
+            (2500.0, 200, "2分割", "200株（2分割）", 500_000.0),
+            (2500.5, 100, "一括", "100株（一括）", 250_050.0),
+            (2501.0, 100, "一括", "100株（一括）", 250_100.0),
+            (5000.0, 100, "一括", "100株（一括）", 500_000.0),
+            (5001.0, None, None, "対象外", None),
+            (-100.0, None, None, "対象外", None),
+            (True, None, None, "対象外", None),
+            (None, None, None, "対象外", None),
+            (float("nan"), None, None, "対象外", None),
+            (float("inf"), None, None, "対象外", None),
+        ]
+        for close, exp_shares, exp_mode, exp_label, exp_cap in cases:
+            with self.subTest(close=close):
+                info = compute_position_sizing_4tier(close)
+                self.assertEqual(info.shares, exp_shares)
+                self.assertEqual(info.mode, exp_mode)
+                self.assertEqual(info.label, exp_label)
+                if exp_cap is None:
+                    self.assertIsNone(info.required_capital)
+                else:
+                    self.assertAlmostEqual(info.required_capital or 0.0, exp_cap, places=4)
+
+    def test_brief_renders_tier4_watch_reasons_na_sectors_and_parser_compatible(self):
+        """ブリーフ出力の4区分・監視銘柄除外理由タグ・N/A業種表記・brief_parser互換性を検証"""
+        from viewer.backend.brief_parser import parse_brief_markdown
+
+        as_of = date(2026, 12, 18)
+        bars = _make_ohlcv_series("4612.T", as_of - timedelta(days=30), 30, base_close=1340.0)
+        res_cand = AnalysisResultModel(
+            rank=1,
+            symbol="4612.T",
+            company_name="テスト化学",
+            market="プライム",
+            sector="化学",
+            date=as_of,
+            total_score=85.0,
+            strategy_type="pullback",
+            sub_scores={"pullback_strategy_score": 85.0, "breakout_strategy_score": 65.0, "trend_env_score": 88.0},
+            key_levels={"close": bars[-1].close},
+            reasons=["テスト根拠"],
+        )
+        res_watch = AnalysisResultModel(
+            rank=0,
+            symbol="9432.T",
+            company_name="テスト通信",
+            market="プライム",
+            sector="情報・通信業",
+            date=as_of,
+            total_score=78.0,
+            strategy_type="breakout",
+            sub_scores={"pullback_strategy_score": 50.0, "breakout_strategy_score": 78.0, "trend_env_score": 80.0},
+            key_levels={"close": 176.0},
+            reasons=["監視テスト"],
+        )
+        bars_watch = _make_ohlcv_series("9432.T", as_of - timedelta(days=30), 30, base_close=160.0)
+        mctx = MarketContextModel(
+            as_of_date=as_of,
+            is_active=True,
+            universe_size=50,
+            valid_sma25_count=50,
+            above_sma25_count=28,
+            breadth_ratio=0.56,
+            regime="neutral",
+            benchmark=BenchmarkMetricsModel(symbol="1306.T", available=True, close=400.0, sma25=395.0, sma75=390.0, above_sma25=True, above_sma75=True),
+            sector_metrics={
+                "電気機器": SectorMetricsModel(sector_33="電気機器", member_count=10, is_sufficient=True, avg_return_20d=5.0, above_sma25_ratio=0.8, sector_momentum_score=90.0),
+                "鉱業": SectorMetricsModel(sector_33="鉱業", member_count=1, is_sufficient=False),
+            },
+            symbol_metrics={
+                "4612.T": SymbolMarketMetricsModel(symbol="4612.T", bar_date=as_of, sector_33="化学", rs_percentile=90.0, sector_momentum_score=70.0),
+            },
+        )
+        cand_item = build_gemini_stock_brief_data(
+            res_cand, bars, market_context=mctx, as_of_date=as_of, is_watch_symbol=False, passed_primary_screening=True
+        )
+        watch_item = build_gemini_stock_brief_data(
+            res_watch, bars_watch, market_context=mctx, as_of_date=as_of, is_watch_symbol=True, passed_primary_screening=False, exclusion_reasons=["株価帯外(<500円)"]
+        )
+
+        md = render_gemini_brief_markdown([cand_item], [watch_item], as_of_date=as_of, market_context=mctx)
+        self.assertIn("業種モメンタム算出対象外（銘柄数不足）", md)
+        self.assertIn("鉱業(1銘柄)", md)
+        self.assertIn("200株（2分割）", md)
+        self.assertIn("除外: 株価帯外(<500円)", md)
+        self.assertIn("- **1次スクリーニング判定**: `除外`（理由: `株価帯外(<500円)`）", md)
+        self.assertIn("- **4区分・推奨ポジション**: `対象外` | 必要資金 `N/A`", md)
+
+        # viewer/backend/brief_parser.py 後方互換パース
+        parsed = parse_brief_markdown(md, filename="gemini_brief_2026-12-18.md")
+        self.assertEqual(parsed.as_of_date, "2026-12-18")
+        self.assertEqual(len(parsed.candidate_stocks), 1)
+        self.assertEqual(len(parsed.watch_stocks), 1)
+        self.assertAlmostEqual(parsed.candidate_stocks[0].close or 0.0, bars[-1].close, places=1)
+        self.assertEqual(parsed.watch_stocks[0].symbol, "9432.T")
 
 
 if __name__ == "__main__":

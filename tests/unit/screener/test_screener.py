@@ -283,6 +283,34 @@ class TestScreenerAndRanking(unittest.TestCase):
         )
         self.assertEqual([r.symbol for r in filtered_mismatch], ["3004.T"])
 
+    def test_hard_exclusion_reasons_and_evaluate_rejection_reasons(self):
+        """hard_exclusion_reasons が apply_hard_exclusions=True で除外され理由タグとして返ることを検証"""
+        screener = Screener()
+        s_bad = self._make_score(
+            "3626.T",
+            strategy_type="pullback",
+            total_score=78.0,
+            pullback_score=78.0,
+        )
+        s_bad.metadata["hard_exclusion_reasons"] = ["売り圧力(2026-12-16 -6.3%/1.83x)"]
+
+        s_ok = self._make_score(
+            "4612.T",
+            strategy_type="pullback",
+            total_score=80.0,
+            pullback_score=80.0,
+        )
+
+        criteria = ScreeningCriteria(min_total_score=65.0, apply_hard_exclusions=True)
+        reasons = screener.evaluate_rejection_reasons(s_bad, criteria=criteria)
+        self.assertEqual(reasons, ["売り圧力(2026-12-16 -6.3%/1.83x)"])
+        filtered = screener.apply_screener([s_bad, s_ok], criteria=criteria)
+        self.assertEqual([r.symbol for r in filtered], ["4612.T"])
+
+        criteria_no_hard = ScreeningCriteria(min_total_score=65.0, apply_hard_exclusions=False)
+        filtered_no_hard = screener.apply_screener([s_bad, s_ok], criteria=criteria_no_hard)
+        self.assertEqual([r.symbol for r in filtered_no_hard], ["3626.T", "4612.T"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,7 @@ class OutputConfig(BaseModel):
     gemini_brief_prefix: str = "gemini_brief"
     gemini_brief_latest_name: str = "gemini_brief_latest.md"
     watch_symbols: List[str] = Field(default_factory=list)
+    watch_file: Optional[str] = None
     watch_sheet_id: Optional[str] = None
     watch_sheet_statuses: List[str] = Field(
         default_factory=lambda: ["発注予定", "監視中"]

@@ -25,6 +25,7 @@ from src.feature_engine.registry import feature_registry
 from src.indicator_calculator.calculator import IndicatorCalculator
 from src.main import (
     DEFAULT_PARALLEL_MIN_SYMBOLS,
+    _load_watch_symbols_from_file,
     _resolve_brief_drive_folder_id,
     _resolve_watch_sheet_id,
     _resolve_watch_sheet_statuses,
@@ -2967,6 +2968,150 @@ market_context:
                     gemini_brief=True,
                 )
             mock_fetch_no_export.assert_not_called()
+
+    def test_watch_file_and_pre_price_band_market_context(self):
+        """--watch-file(JSON/TXT) 読み込み、株価帯前ユニバースでの MarketContext 構築、監視銘柄除外理由タグを検証"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            # 1. watch-file の JSON/TXT 読み込みテスト
+            json_array_path = tmp_path / "watch_arr.json"
+            json_array_path.write_text('["7203", "6758.T", "7203"]', encoding="utf-8")
+            self.assertEqual(_load_watch_symbols_from_file(json_array_path), ["7203.T", "6758.T"])
+
+            json_obj_path = tmp_path / "watch_obj.json"
+            json_obj_path.write_text('{"watch_symbols": ["4612", "4768.T"]}', encoding="utf-8")
+            self.assertEqual(_load_watch_symbols_from_file(json_obj_path), ["4612.T", "4768.T"])
+
+            txt_path = tmp_path / "watch.txt"
+            txt_path.write_text("# comment\n2002, 3003\n6758 # inline\n", encoding="utf-8")
+            self.assertEqual(_load_watch_symbols_from_file(txt_path), ["2002.T", "3003.T", "6758.T"])
+
+            # 2. 株価帯外(<500円)の銘柄も MarketContext の母集団には含め、1次スクリーニング対象からは除外しつつ監視銘柄に出力される
+            def make_const_bars(sym: str, close: float, vol: int, days: int = 90):
+                start = date(2025, 10, 1)
+                return [
+                    OhlcvModel(
+                        symbol=sym,
+                        date=start + timedelta(days=i),
+                        open=close,
+                        high=close * 1.015,
+                        low=close * 0.985,
+                        close=close,
+                        volume=vol,
+                    )
+                    for i in range(days)
+                ]
+
+            sub500_bars = make_const_bars("9432.T", close=180.0, vol=25_000_000)  # TV=45億, <500円
+            ok_bars = _build_uptrend_breakout_ohlcv("4612.T", days=90)
+            as_of = ok_bars[-1].date
+            ohlcv_map = {"9432.T": sub500_bars, "4612.T": ok_bars}
+            fin_map = {
+                "9432.T": _build_sample_financial("9432.T"),
+                "4612.T": _build_sample_financial("4612.T"),
+            }
+            masters = [
+                StockMasterModel(code="9432", symbol="9432.T", name="テスト低位", market="プライム", sector_33="情報・通信業"),
+                StockMasterModel(code="4612", symbol="4612.T", name="テスト化学", market="プライム", sector_33="化学"),
+            ]
+            cfg_path = tmp_path / "cfg_pre_band.yaml"
+            cfg_path.write_text(
+                """
+pre_screening:
+  target_markets: ["プライム"]
+  min_avg_trading_value: 100000000.0
+  min_close: 500.0
+  max_close: 5000.0
+market_context:
+  enabled: true
+  min_universe_size: 2
+  min_sector_size: 2
+output:
+  formats: ["gemini"]
+""",
+                encoding="utf-8",
+            )
+            watch_txt = tmp_path / "watch_run.txt"
+            watch_txt.write_text("9432\n", encoding="utf-8")
+
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch"), \
+                 patch("src.main.collect_benchmark_ohlcv", return_value=[]), \
+                 patch("src.main.collect_ohlcv_data", side_effect=lambda sym, *a, **kw: ohlcv_map[sym]), \
+                 patch("src.main.collect_financial_data", side_effect=lambda sym, *a, **kw: fin_map[sym]), \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                res = run_full_pipeline(
+                    symbols=["9432.T", "4612.T"],
+                    start_date=ok_bars[0].date,
+                    end_date=as_of,
+                    as_of_date=as_of,
+                    config_path=cfg_path,
+                    output_dir=tmp_path / "out",
+                    export_reports=True,
+                    apply_liquidity_filter=True,
+                    use_cache=False,
+                    allow_irbank_download=False,
+                    workers=1,
+                    watch_file=str(watch_txt),
+                    gemini_brief=True,
+                )
+
+            # 株価帯外(<500円)の 9432.T は MarketContext 母集団に含まれる (universe_size=2) が、1次処理対象は 4612.T のみ
+            self.assertEqual(res["market_context"].universe_size, 2)
+            self.assertEqual(res["processed_symbols"], ["4612.T"])
+            brief_md = (tmp_path / "out" / f"gemini_brief_{as_of.isoformat()}.md").read_text(encoding="utf-8")
+            self.assertIn("9432.T", brief_md)
+            self.assertIn("株価帯外(<500円)", brief_md)
+
+            # 3. _load_watch_symbols_from_file の数値コード・不在・不正JSON検証
+            num_json = tmp_path / "watch_num.json"
+            num_json.write_text('[7203, "6758", true]', encoding="utf-8")
+            self.assertEqual(_load_watch_symbols_from_file(num_json), ["7203.T", "6758.T"])
+
+            with self.assertRaises(FileNotFoundError):
+                _load_watch_symbols_from_file(tmp_path / "missing.json")
+
+            bad_json = tmp_path / "bad.json"
+            bad_json.write_text("{invalid json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _load_watch_symbols_from_file(bad_json)
+
+            # 4. _slice_score_inputs がデフォルト120本の履歴を保持し未ソート入力でも昇順整列する
+            from src.pipeline_worker import _slice_score_inputs
+            bars_130 = make_const_bars("1234.T", close=1000.0, vol=100_000, days=130)
+            target_dt = bars_130[-1].date
+            fs_dummy = [FeatureSetModel(symbol="1234.T", date=target_dt, results=[])]
+            sliced_ohlcv, _ = _slice_score_inputs(fs_dummy, list(reversed(bars_130)), [])
+            self.assertEqual(len(sliced_ohlcv), 121)
+            self.assertEqual(sliced_ohlcv[0].date, bars_130[9].date)
+            self.assertEqual(sliced_ohlcv[-1].date, target_dt)
+
+            # 5. apply_liquidity_filter=False 時は 500円未満銘柄に「株価帯外」タグが誤付与されない
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch"), \
+                 patch("src.main.collect_benchmark_ohlcv", return_value=[]), \
+                 patch("src.main.collect_ohlcv_data", side_effect=lambda sym, *a, **kw: ohlcv_map[sym]), \
+                 patch("src.main.collect_financial_data", side_effect=lambda sym, *a, **kw: fin_map[sym]), \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                run_full_pipeline(
+                    symbols=["9432.T", "4612.T"],
+                    start_date=ok_bars[0].date,
+                    end_date=as_of,
+                    as_of_date=as_of,
+                    config_path=cfg_path,
+                    output_dir=tmp_path / "out_noliq",
+                    export_reports=True,
+                    apply_liquidity_filter=False,
+                    use_cache=False,
+                    allow_irbank_download=False,
+                    workers=1,
+                    watch_symbols=["9432"],
+                    gemini_brief=True,
+                )
+            brief_noliq = (tmp_path / "out_noliq" / f"gemini_brief_{as_of.isoformat()}.md").read_text(encoding="utf-8")
+            self.assertNotIn("株価帯外(<500円)", brief_noliq)
 
 
 if __name__ == "__main__":
