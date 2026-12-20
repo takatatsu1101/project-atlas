@@ -117,6 +117,12 @@ output:
   gemini_brief_latest_name: "gemini_brief_latest.md"
   # 継続評価対象の監視銘柄コード一覧（CLI --watch-symbols 指定時はそちらが優先）
   watch_symbols: []
+  # 管理台帳スプレッドシート ID（環境変数 GOOGLE_DRIVE_WATCH_SHEET_ID または --watch-sheet-id で指定推奨）
+  watch_sheet_id: null
+  # 管理台帳スプレッドシートから抽出する対象ステータス
+  watch_sheet_statuses:
+    - "発注予定"
+    - "監視中"
 
 # 6. フォワードリターン検証設定
 evaluation:

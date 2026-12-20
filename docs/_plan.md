@@ -381,15 +381,15 @@ Gemini アプリが 2 次選別結果を記録している Google スプレッ�
 - [ ] **PR #1: 管理台帳スプレッドシート（`発注予定`・`監視中`）からの監視銘柄自動同期（パターン A） (`feat/watch-sheet-sync`)**
     - **目的**: 追加ライブラリ・Google Sheets API 有効化・OAuth トークン再取得なしで、既存の `requests` + Drive API v3 基盤を活かして監視銘柄コードを自動取得し、ブリーフの `## 2. 既存監視銘柄` へ漏れなく最新データを出力する。
     - **対象スコープ**:
-        - [ ] `src/presentation/gemini_brief.py`（`GoogleDriveBriefDelivery`）に `export_file_text(file_id, mime_type="text/csv")` および `folder_id` 任意化の初期化経路（`from_env(..., require_folder_id=False)`）を追加。
-        - [ ] `src/data_collector/watch_sheet.py` を新設し、CSV 純粋パーサー（UTF-8 BOM・柔軟ヘッダー一致・全角/英字混在コード正規化・`発注予定`/`監視中` 絞り込み・順序保持重複排除・不正行警告スキップ）および Drive 取得ラッパーを実装。
-        - [ ] `src/config/screening_config.py`（`OutputConfig`）へ `watch_sheet_id` / `watch_sheet_statuses` を追加し、`src/main.py` へ `--watch-sheet-id` / `--watch-sheet-statuses` / `--strict-watch-sheet` と手動指定分＋シート抽出分の重複排除マージ（親プロセス 1 回取得・デフォルト失敗時フォールバック続行）を統合。
-        - [ ] `.github/workflows/daily_gemini_brief.yml` へ `GOOGLE_DRIVE_WATCH_SHEET_ID` 連携および `workflow_dispatch` の `skip_watch_sheet` 入力を追加。
-        - [ ] 単体・結合テスト（`test_watch_sheet.py`, `test_gemini_brief.py`, `test_screening_config.py`, `test_pipeline_integration.py`）を追加・拡充。
+        - [x] `src/presentation/gemini_brief.py`（`GoogleDriveBriefDelivery`）に `export_file_text(file_id, mime_type="text/csv")` および `folder_id` 任意化の初期化経路（`from_env(..., require_folder_id=False)`）を追加。
+        - [x] `src/data_collector/watch_sheet.py` を新設し、CSV 純粋パーサー（UTF-8 BOM・柔軟ヘッダー一致・全角/英字混在コード正規化・`発注予定`/`監視中` 絞り込み・順序保持重複排除・不正行警告スキップ）および Drive 取得ラッパーを実装。
+        - [x] `src/config/screening_config.py`（`OutputConfig`）へ `watch_sheet_id` / `watch_sheet_statuses` を追加し、`src/main.py` へ `--watch-sheet-id` / `--watch-sheet-statuses` / `--strict-watch-sheet` と手動指定分＋シート抽出分の重複排除マージ（親プロセス 1 回取得・デフォルト失敗時フォールバック続行）を統合。
+        - [x] `.github/workflows/daily_gemini_brief.yml` へ `GOOGLE_DRIVE_WATCH_SHEET_ID` 連携および `workflow_dispatch` の `skip_watch_sheet` 入力を追加。
+        - [x] 単体・結合テスト（`test_watch_sheet.py`, `test_gemini_brief.py`, `test_screening_config.py`, `test_pipeline_integration.py`）を追加・拡充。
     - **変更予定ファイル**:
         - `src/presentation/gemini_brief.py`
         - `src/data_collector/watch_sheet.py`（新規）
-        - `src/config/screening_config.py`
+        - `src/config/screening_config.py`, `config/screening_gemini.yaml`
         - `src/main.py`
         - `.github/workflows/daily_gemini_brief.yml`
         - `tests/unit/data_collector/test_watch_sheet.py`（新規）
@@ -400,9 +400,9 @@ Gemini アプリが 2 次選別結果を記録している Google スプレッ�
         - 実スプレッドシート ID や個人メールアドレス・保有情報はリポジトリやドキュメントにハードコードしない。
         - 台帳の指値・損切り・利確目標のブリーフ併記やチャートライン描画（パターン B）は必要になった際に別 PR で段階拡張する。
     - **完了条件（テストおよび動作確認）**:
-        - 新規・更新単体/結合テストおよびルート既存全テストスイートが全件パスすること。
-        - `daily_gemini_brief.yml` の YAML 構文・条件分岐が整合していること。
-        - （Secrets 登録後にユーザー環境にて実施）`GOOGLE_DRIVE_WATCH_SHEET_ID` 設定時の `workflow_dispatch` 実行で、`発注予定`・`監視中` 銘柄が `## 2. 既存監視銘柄` へ出力されること。
+        - [x] 新規・更新単体/結合テストおよびルート既存全テストスイートが全件パスすること。
+        - [x] `daily_gemini_brief.yml` の YAML 構文・条件分岐が整合していること。
+        - [ ] （Secrets 登録後にユーザー環境にて実施）`GOOGLE_DRIVE_WATCH_SHEET_ID` 設定時の `workflow_dispatch` 実行で、`発注予定`・`監視中` 銘柄が `## 2. 既存監視銘柄` へ出力されること。
 
 ## 4. 今後のマイルストーン
 - [x] 2026/08/31: フェーズ2の「特徴量・パターン追加およびパイプライン結合」完了
@@ -420,6 +420,7 @@ Gemini アプリが 2 次選別結果を記録している Google スプレッ�
 - [ ] フェーズ8 PR #1: 管理台帳スプレッドシート（発注予定・監視中）からの監視銘柄自動同期
 
 ## 5. 実行ログ (最新の作業のみ記載)
+- 2026/12/20: フェーズ8 PR #1（`feat/watch-sheet-sync`）を実施。`GoogleDriveBriefDelivery`（`src/presentation/gemini_brief.py`）に `require_folder_id`（デフォルト `True` 維持）と `export_file_text(file_id, mime_type="text/csv")`（`file_id`・`access_token` 非露出、UTF-8 BOM 対応）を追加し、`src/data_collector/watch_sheet.py`（CSV 純粋パーサー：`newline=""`・単独 CR/CRLF・BOM・柔軟ヘッダー・全角/英字混在コード正規化・`発注予定`/`監視中` 抽出・順序保持重複排除）を新設。さらに `OutputConfig`、`config/screening_gemini.yaml`、`src/main.py`（`--watch-sheet-id` / `--watch-sheet-statuses` / `--strict-watch-sheet`、全角カンマ対応 NFKC 先行分割、手動指定分との重複排除マージ、親プロセス 1 回取得・デフォルト失敗時フォールバック）、および `.github/workflows/daily_gemini_brief.yml`（`GOOGLE_DRIVE_WATCH_SHEET_ID`、`skip_watch_sheet`）へ統合した。ルート全テスト（406件+19サブテスト）・ビューアーテスト（13件）・YAML 構文確認および `atlas-reviewer` によるレビュー承認を確認した（`GOOGLE_DRIVE_WATCH_SHEET_ID` 登録後の実環境 `workflow_dispatch` 疎通のみユーザー環境で実施）。
 - 2026/12/20: フェーズ8（管理台帳スプレッドシート連携による監視銘柄自動同期・パターン A）の仕様・開発計画を策定し、`docs/specifications/watch_sheet_sync.md`（新規）、`docs/specifications/github_actions_drive_sync.md`、`docs/README.md`、`docs/_plan.md` を更新（Drive API v3 CSV エクスポートによる `発注予定`・`監視中` 銘柄コード自動抽出、既存 `--watch-symbols` 合流、追加 SDK 不要・フォールバック・並列ワーカー制約・テスト方針を定義）。
 - 2026/11/29: フェーズ7 PR #2（`feat/local-chart-viewer`）を実施。既存パイプライン（`src/`, `config/`, `data/`, `.github/`, ルート `requirements.txt`/`.gitignore`）に一切変更を加えず、`viewer/` 配下へ完全に隔離した独立ローカル Web チャートビューアーを構築。`viewer/backend/`（`brief_locator.py`: Google Drive 同期フォルダ自動検出・アカウント名秘匿マスク・重複統合、`brief_parser.py`: BB 記載あり/なし双方対応パーサー、`price_service.py`: `yfinance` 長期株価オンデマンド取得＆`viewer/.cache/price/` Parquet キャッシュ、`technicals.py`: `IndicatorCalculator` 片方向・キャッシュ無効呼び出しによる統一算出＆週足変換＆先読み遮断 `as_of_bb20`＆基準日以降リターン/MFE/MAE 集計、`main.py`: FastAPI ルータ）、`viewer/frontend/`（TradingView Lightweight Charts v4.2.3 同梱・ダーク/ライト切替・2カラム・SMA5/25/75/200・BB20 ±1σ〜±3σ・Atlas 価格ライン・基準日縦線・RSI14/MACD 同期サブペイン・答え合わせバー・詳細パネル）、および macOS 起動スクリプト `viewer/StartAtlasViewer.command` を実装。`viewer/tests`（13件）およびルート全テスト（396件+19サブテスト）の全パス、Google ドライブ実ブリーフ・Yahoo Finance 実データによる API/HTML 疎通確認、ならびに `atlas-reviewer` によるレビュー承認を確認した。
 - 2026/11/29: フェーズ7 PR #1（`feat/brief-bollinger-bands`）を実施。`IndicatorCalculator`（`src/indicator_calculator/calculator.py`）に `_compute_bollinger_bands` / `calculate_bollinger_bands` を実装し、`calculate_indicators()` へ 20 営業日ボリンジャーバンド（`BB20`・母標準偏差 `ddof=0`・±1σ/±2σ/±3σ・現在σ位置・バンド幅%）の一括ベクトル算出および 20 本以上データ向けの `required_cache_keys` 検証を追加（先行変動後のゼロ分散における浮動小数点丸め誤差を `max == min` 判定で厳密化し、`inf`/オーバーフロー防御を実施）。さらに `src/presentation/gemini_brief.py` にて `as_of_date` 以下へスライス済み `indicator_sets` からの `BB20` 参照（未指定・破損時のみ `IndicatorCalculator` へフォールバック）および推奨銘柄・監視銘柄双方の `構造節目` 直下へのボリンジャーバンド行出力を統合。単体テスト拡充・全テスト（396件+19サブテスト）パスおよび `atlas-reviewer` によるレビュー承認を確認した。

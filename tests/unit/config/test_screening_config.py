@@ -209,6 +209,8 @@ ranking:
         self.assertIn("gemini", cfg.output.formats)
         self.assertEqual(cfg.output.gemini_brief_latest_name, "gemini_brief_latest.md")
         self.assertIsNone(cfg.output.gemini_brief_drive_folder_id)
+        self.assertIsNone(cfg.output.watch_sheet_id)
+        self.assertEqual(cfg.output.watch_sheet_statuses, ["発注予定", "監視中"])
 
     def test_output_config_drive_folder_id_default_and_yaml(self):
         """OutputConfig.gemini_brief_drive_folder_id のデフォルト None と YAML 上書きを検証"""
@@ -222,6 +224,28 @@ ranking:
             )
             cfg = load_screening_config(yaml_path)
             self.assertEqual(cfg.output.gemini_brief_drive_folder_id, "folder_abc_123")
+
+    def test_output_config_watch_sheet_defaults_and_yaml_override(self):
+        """OutputConfig.watch_sheet_id / watch_sheet_statuses のデフォルト値と YAML 上書きを検証"""
+        default_out = OutputConfig()
+        self.assertIsNone(default_out.watch_sheet_id)
+        self.assertEqual(default_out.watch_sheet_statuses, ["発注予定", "監視中"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_path = Path(tmpdir) / "sheet_cfg.yaml"
+            yaml_path.write_text(
+                """
+output:
+  watch_sheet_id: "dummy_sheet_abc"
+  watch_sheet_statuses:
+    - "監視中"
+    - "保有中"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_screening_config(yaml_path)
+            self.assertEqual(cfg.output.watch_sheet_id, "dummy_sheet_abc")
+            self.assertEqual(cfg.output.watch_sheet_statuses, ["監視中", "保有中"])
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ from src.indicator_calculator.calculator import IndicatorCalculator
 from src.main import (
     DEFAULT_PARALLEL_MIN_SYMBOLS,
     _resolve_brief_drive_folder_id,
+    _resolve_watch_sheet_id,
+    _resolve_watch_sheet_statuses,
     _resolve_watch_symbols,
     _resolve_worker_count,
     main,
@@ -2716,6 +2718,255 @@ market_context:
 
             mock_dc_empty.warmup_irbank_cache.assert_not_called()
             self.assertEqual(res_empty_master["processed_symbols"], [])
+
+    def test_watch_sheet_cli_merge_no_call_and_fallback_modes(self):
+        """
+        管理台帳スプレッドシート連携の統合動作を検証する:
+        1) CLI 引数（--watch-sheet-id / --watch-sheet-statuses / --strict-watch-sheet）の解釈
+        2) 手動 watch_symbols とシート抽出分の重複排除マージおよびプリフェッチ・ブリーフ反映
+        3) watch_sheet_id 未指定時は Drive 取得を呼ばないこと
+        4) 取得失敗時: strict=False で警告続行 / strict=True で例外送出
+        """
+        # 1) CLI パース検証
+        parsed = parse_args(
+            [
+                "--watch-sheet-id",
+                "dummy_sheet_cli",
+                "--watch-sheet-statuses",
+                "発注予定",
+                "監視中",
+                "--strict-watch-sheet",
+            ]
+        )
+        self.assertEqual(parsed.watch_sheet_id, "dummy_sheet_cli")
+        self.assertEqual(parsed.watch_sheet_statuses, ["発注予定", "監視中"])
+        self.assertTrue(parsed.strict_watch_sheet)
+
+        # 1b) _resolve_watch_sheet_id 優先順位（CLI > YAML > 環境変数）
+        with patch.dict(os.environ, {"GOOGLE_DRIVE_WATCH_SHEET_ID": "env_id"}, clear=True):
+            self.assertEqual(
+                _resolve_watch_sheet_id("cli_id", "yaml_id"), "cli_id"
+            )
+            self.assertEqual(
+                _resolve_watch_sheet_id("  ", "yaml_id"), "yaml_id"
+            )
+            self.assertEqual(
+                _resolve_watch_sheet_id(None, None), "env_id"
+            )
+
+        # 1c) _resolve_watch_sheet_statuses 全角カンマ/空白・重複排除・空指定フォールバック
+        self.assertEqual(
+            _resolve_watch_sheet_statuses(["発注予定，監視中　発注予定、保留"], ["保有中"]),
+            ["発注予定", "監視中", "保留"],
+        )
+        self.assertEqual(
+            _resolve_watch_sheet_statuses(["  ,、 "], []),
+            ["発注予定", "監視中"],
+        )
+
+        bars_7203 = _build_uptrend_breakout_ohlcv("7203.T", days=90)
+        bars_6758 = _build_uptrend_breakout_ohlcv("6758.T", days=90)
+        bars_9984 = _build_uptrend_breakout_ohlcv("9984.T", days=90)
+        as_of = bars_7203[-1].date
+        ohlcv_map = {
+            "7203.T": bars_7203,
+            "6758.T": bars_6758,
+            "9984.T": bars_9984,
+        }
+        fin_map = {sym: _build_sample_financial(sym) for sym in ohlcv_map}
+        masters = [
+            StockMasterModel(code="7203", symbol="7203.T", name="トヨタ", market="プライム", sector_33="輸送用機器"),
+            StockMasterModel(code="6758", symbol="6758.T", name="ソニー", market="プライム", sector_33="電気機器"),
+            StockMasterModel(code="9984", symbol="9984.T", name="ソフトバンクG", market="プライム", sector_33="情報・通信業"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "sheet_pipeline.yaml"
+            cfg_path.write_text(
+                "output:\n  formats:\n    - \"gemini\"\n",
+                encoding="utf-8",
+            )
+            out_merge = Path(tmpdir) / "out_merge"
+
+            # 2) 手動 + シート重複排除マージとプリフェッチ・ブリーフ反映
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch") as mock_prefetch, \
+                 patch("src.main.collect_ohlcv_data", side_effect=lambda sym, *args, **kwargs: ohlcv_map[sym]), \
+                 patch("src.main.collect_financial_data", side_effect=lambda sym, *args, **kwargs: fin_map[sym]), \
+                 patch(
+                     "src.main.fetch_watch_symbols_from_drive_sheet",
+                     return_value=["6758.T", "9984.T"],
+                 ) as mock_fetch_sheet, \
+                 patch.dict(os.environ, {}, clear=True), \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                run_full_pipeline(
+                    symbols=["7203.T"],
+                    start_date=bars_7203[0].date,
+                    end_date=as_of,
+                    as_of_date=as_of,
+                    config_path=cfg_path,
+                    output_dir=out_merge,
+                    export_reports=True,
+                    use_cache=False,
+                    allow_irbank_download=False,
+                    workers=1,
+                    watch_symbols=["6758.T"],
+                    watch_sheet_id="dummy_sheet_1",
+                    watch_sheet_statuses=["発注予定", "監視中"],
+                    gemini_brief=True,
+                )
+
+            mock_fetch_sheet.assert_called_once_with(
+                "dummy_sheet_1",
+                target_statuses=["発注予定", "監視中"],
+            )
+            self.assertEqual(
+                mock_prefetch.call_args.args[0],
+                ["7203.T", "6758.T", "9984.T"],
+            )
+            brief_text = (out_merge / f"gemini_brief_{as_of.isoformat()}.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("### [監視] 6758.T", brief_text)
+            self.assertIn("### [監視] 9984.T", brief_text)
+
+            # 3) 未指定時は Drive 取得を一切呼ばない
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch"), \
+                 patch("src.main.collect_ohlcv_data", side_effect=lambda sym, *args, **kwargs: ohlcv_map[sym]), \
+                 patch("src.main.collect_financial_data", side_effect=lambda sym, *args, **kwargs: fin_map[sym]), \
+                 patch("src.main.fetch_watch_symbols_from_drive_sheet") as mock_fetch_none, \
+                 patch.dict(os.environ, {}, clear=True), \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                run_full_pipeline(
+                    symbols=["7203.T"],
+                    start_date=bars_7203[0].date,
+                    end_date=as_of,
+                    as_of_date=as_of,
+                    config_path=cfg_path,
+                    output_dir=Path(tmpdir) / "out_none",
+                    export_reports=True,
+                    use_cache=False,
+                    allow_irbank_download=False,
+                    workers=1,
+                    gemini_brief=True,
+                )
+            mock_fetch_none.assert_not_called()
+
+            # 4) 失敗時: strict=False では手動 watch_symbols を保持して警告完了、strict=True では例外送出
+            out_soft = Path(tmpdir) / "out_soft"
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch") as mock_prefetch_soft, \
+                 patch("src.main.collect_ohlcv_data", side_effect=lambda sym, *args, **kwargs: ohlcv_map[sym]), \
+                 patch("src.main.collect_financial_data", side_effect=lambda sym, *args, **kwargs: fin_map[sym]), \
+                 patch(
+                     "src.main.fetch_watch_symbols_from_drive_sheet",
+                     side_effect=RuntimeError("sheet unavailable"),
+                 ), \
+                 self.assertLogs("src.main", level="WARNING") as cm_warn, \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                run_full_pipeline(
+                    symbols=["7203.T"],
+                    start_date=bars_7203[0].date,
+                    end_date=as_of,
+                    as_of_date=as_of,
+                    config_path=cfg_path,
+                    output_dir=out_soft,
+                    export_reports=True,
+                    use_cache=False,
+                    allow_irbank_download=False,
+                    workers=1,
+                    watch_symbols=["6758.T"],
+                    watch_sheet_id="dummy_sheet_err",
+                    strict_watch_sheet=False,
+                    gemini_brief=True,
+                )
+            self.assertTrue(any("管理台帳スプレッドシート" in m for m in cm_warn.output))
+            self.assertEqual(mock_prefetch_soft.call_args.args[0], ["7203.T", "6758.T"])
+            soft_brief_text = (out_soft / f"gemini_brief_{as_of.isoformat()}.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("### [監視] 6758.T", soft_brief_text)
+
+            # 4b) 環境変数 GOOGLE_DRIVE_WATCH_SHEET_ID のみ設定時にも自動取得が呼ばれること
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch"), \
+                 patch("src.main.collect_ohlcv_data", side_effect=lambda sym, *args, **kwargs: ohlcv_map[sym]), \
+                 patch("src.main.collect_financial_data", side_effect=lambda sym, *args, **kwargs: fin_map[sym]), \
+                 patch(
+                     "src.main.fetch_watch_symbols_from_drive_sheet",
+                     return_value=["9984.T"],
+                 ) as mock_fetch_env, \
+                 patch.dict(os.environ, {"GOOGLE_DRIVE_WATCH_SHEET_ID": "env_sheet_id_1"}, clear=True), \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                run_full_pipeline(
+                    symbols=["7203.T"],
+                    start_date=bars_7203[0].date,
+                    end_date=as_of,
+                    as_of_date=as_of,
+                    config_path=cfg_path,
+                    output_dir=Path(tmpdir) / "out_env",
+                    export_reports=True,
+                    use_cache=False,
+                    allow_irbank_download=False,
+                    workers=1,
+                    gemini_brief=True,
+                )
+            mock_fetch_env.assert_called_once_with(
+                "env_sheet_id_1", target_statuses=["発注予定", "監視中"]
+            )
+
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch"), \
+                 patch(
+                     "src.main.fetch_watch_symbols_from_drive_sheet",
+                     side_effect=RuntimeError("sheet unavailable"),
+                 ), \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                with self.assertRaises(RuntimeError):
+                    run_full_pipeline(
+                        symbols=["7203.T"],
+                        start_date=bars_7203[0].date,
+                        end_date=as_of,
+                        as_of_date=as_of,
+                        config_path=cfg_path,
+                        output_dir=Path(tmpdir) / "out_strict",
+                        export_reports=True,
+                        use_cache=False,
+                        allow_irbank_download=False,
+                        workers=1,
+                        watch_sheet_id="dummy_sheet_err",
+                        strict_watch_sheet=True,
+                        gemini_brief=True,
+                    )
+
+            # 5) export_reports=False のときは環境変数に ID があっても通信しない
+            with patch("src.main.MasterManager") as mock_master_cls, \
+                 patch("src.main.prefetch_ohlcv_batch"), \
+                 patch("src.main.collect_ohlcv_data", side_effect=lambda sym, *args, **kwargs: ohlcv_map[sym]), \
+                 patch("src.main.collect_financial_data", side_effect=lambda sym, *args, **kwargs: fin_map[sym]), \
+                 patch("src.main.fetch_watch_symbols_from_drive_sheet") as mock_fetch_no_export, \
+                 patch.dict(os.environ, {"GOOGLE_DRIVE_WATCH_SHEET_ID": "env_sheet_should_not_call"}), \
+                 redirect_stdout(io.StringIO()):
+                mock_master_cls.return_value.load_master.return_value = masters
+                run_full_pipeline(
+                    symbols=["7203.T"],
+                    start_date=bars_7203[0].date,
+                    end_date=as_of,
+                    as_of_date=as_of,
+                    config_path=cfg_path,
+                    export_reports=False,
+                    use_cache=False,
+                    allow_irbank_download=False,
+                    workers=1,
+                    gemini_brief=True,
+                )
+            mock_fetch_no_export.assert_not_called()
 
 
 if __name__ == "__main__":

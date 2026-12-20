@@ -1110,6 +1110,108 @@ class TestGoogleDriveBriefDelivery(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 delivery.upload_single_file(Path(tmpdir) / "no_file.zip")
 
+    def test_export_file_text_and_from_env_without_folder_id(self):
+        """export_file_text の BOM 除去・リトライ・機密非露出および require_folder_id=False を検証"""
+        csv_resp = _make_mock_response(200)
+        csv_resp.content = "\ufeffステータス,証券コード\n発注予定,4768\n".encode("utf-8")
+        sleeps: List[float] = []
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.request.side_effect = [
+            _make_mock_response(200, {"access_token": "acc_exp_secret"}),
+            _make_mock_response(429, {"error": {"message": "rate limit"}}),
+            csv_resp,
+        ]
+        delivery = GoogleDriveBriefDelivery.from_env(
+            environ={
+                "GOOGLE_DRIVE_CLIENT_ID": "cid_env",
+                "GOOGLE_DRIVE_CLIENT_SECRET": "csec_env",
+                "GOOGLE_DRIVE_REFRESH_TOKEN": "rt_env",
+            },
+            require_folder_id=False,
+            max_retries=2,
+            backoff_base=0.5,
+            session=mock_session,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(delivery.folder_id, "")
+
+        text = delivery.export_file_text("dummy_sheet_id", mime_type="text/csv")
+        self.assertEqual(text, "ステータス,証券コード\n発注予定,4768\n")
+        self.assertEqual(sleeps, [0.5])
+        exp_call = mock_session.request.call_args_list[2]
+        self.assertEqual(exp_call.args[0], "GET")
+        self.assertEqual(
+            exp_call.args[1],
+            "https://www.googleapis.com/drive/v3/files/dummy_sheet_id/export",
+        )
+        self.assertEqual(exp_call.kwargs["params"], {"mimeType": "text/csv"})
+        self.assertEqual(exp_call.kwargs["headers"]["Authorization"], "Bearer acc_exp_secret")
+
+        # 入力バリデーション
+        with self.assertRaises(ValueError):
+            delivery.export_file_text("   ")
+        with self.assertRaises(ValueError):
+            delivery.export_file_text("dummy_sheet_id", mime_type="  ")
+
+        # folder_id 未設定のまま deliver() 等を呼ぶと ValueError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sample = Path(tmpdir) / "gemini_brief_latest.md"
+            sample.write_text("# test", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                delivery.deliver({"gemini_latest": sample}, date(2026, 12, 20))
+            with self.assertRaises(ValueError):
+                delivery.upload_single_file(sample)
+            with self.assertRaises(ValueError):
+                delivery.download_named_file("a.zip", Path(tmpdir) / "a.zip")
+
+        # エラー時の access_token / file_id 非露出（403）
+        err_session = MagicMock(spec=requests.Session)
+        err_session.request.side_effect = [
+            _make_mock_response(200, {"access_token": "tok_must_hide"}),
+            _make_mock_response(
+                403,
+                {"error": {"message": "denied tok_must_hide for secret_sheet_id_99"}},
+            ),
+        ]
+        err_delivery = GoogleDriveBriefDelivery(
+            "cid", "csec", "rt", require_folder_id=False, max_retries=0, session=err_session
+        )
+        with self.assertRaises(GoogleDriveDeliveryError) as ctx:
+            err_delivery.export_file_text("secret_sheet_id_99")
+        self.assertNotIn("tok_must_hide", str(ctx.exception))
+        self.assertNotIn("secret_sheet_id_99", str(ctx.exception))
+
+        # RequestException に URL / file_id が含まれても非露出
+        req_err_session = MagicMock(spec=requests.Session)
+        req_err_session.request.side_effect = [
+            _make_mock_response(200, {"access_token": "tok_req_hide"}),
+            requests.ConnectionError(
+                "failed GET https://www.googleapis.com/drive/v3/files/secret_sheet_id_req/export"
+            ),
+        ]
+        req_err_delivery = GoogleDriveBriefDelivery(
+            "cid", "csec", "rt", require_folder_id=False, max_retries=0, session=req_err_session
+        )
+        with self.assertRaises(GoogleDriveDeliveryError) as ctx_req:
+            req_err_delivery.export_file_text("secret_sheet_id_req")
+        self.assertNotIn("tok_req_hide", str(ctx_req.exception))
+        self.assertNotIn("secret_sheet_id_req", str(ctx_req.exception))
+
+        # UTF-8 デコード失敗時は GoogleDriveDeliveryError（file_id 非露出）
+        bad_utf8_resp = _make_mock_response(200)
+        bad_utf8_resp.content = b"\xff\xfe\x00\x01"
+        bad_utf8_session = MagicMock(spec=requests.Session)
+        bad_utf8_session.request.side_effect = [
+            _make_mock_response(200, {"access_token": "acc_bad_utf8"}),
+            bad_utf8_resp,
+        ]
+        bad_utf8_delivery = GoogleDriveBriefDelivery(
+            "cid", "csec", "rt", require_folder_id=False, max_retries=0, session=bad_utf8_session
+        )
+        with self.assertRaises(GoogleDriveDeliveryError) as ctx_utf8:
+            bad_utf8_delivery.export_file_text("secret_sheet_id_utf8")
+        self.assertNotIn("secret_sheet_id_utf8", str(ctx_utf8.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
