@@ -535,12 +535,32 @@ select#brief-date-select {
   left: 10px;
   z-index: 10;
   font-size: 11px;
+  line-height: 1.4;
   color: var(--text-secondary);
-  background: rgba(15, 20, 27, 0.68);
-  padding: 2px 8px;
+  background: rgba(15, 20, 27, 0.72);
+  padding: 3px 8px;
   border-radius: 4px;
   pointer-events: none;
   font-variant-numeric: tabular-nums;
+  max-width: calc(100% - 90px);
+}
+
+.legend-row {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.legend-series {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 1px;
+  font-size: 10.5px;
+}
+
+.legend-item {
+  font-weight: 600;
 }
 
 html[data-theme="light"] .pane-legend {
