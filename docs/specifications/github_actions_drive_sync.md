@@ -13,11 +13,12 @@
 ```mermaid
 flowchart LR
     GHA["GitHub Actions (平日 JST 19:00 / 手動)"] --> Cache["actions/cache (data/price, financial, master)"]
-    Cache --> Main["src.main (--config config/screening_gemini.yaml)"]
+    Sheet["管理台帳スプレッドシート (任意 / 先頭タブ: 現行・監視中)"] -->|"Drive API v3 CSV export (発注予定・監視中)"| Main["src.main (--config config/screening_gemini.yaml)"]
+    Cache --> Main
     Vars["GitHub Variables (WATCH_SYMBOLS)"] --> Main
     Main --> Brief["output/gemini_brief_*.md / latest"]
     Brief --> Backend["GoogleDriveBriefDelivery (requests / Drive API v3)"]
-    Secrets["GitHub Secrets (OAuth 2.0 + Folder ID)"] --> Backend
+    Secrets["GitHub Secrets (OAuth 2.0 + Folder ID + Sheet ID)"] --> Backend
     Backend --> Drive["個人 Google ドライブ (指定フォルダ)"]
     Brief --> Artifact["Actions Artifacts (14日保持)"]
 ```
@@ -57,10 +58,12 @@ flowchart LR
 - **CLI オプション連携（`src/main.py`）**:
   - `--brief-drive-folder-id`: Drive API 配信先フォルダ ID（優先順位: CLI 引数 ＞ `config` YAML `output.gemini_brief_drive_folder_id` ＞ 環境変数 `GOOGLE_DRIVE_FOLDER_ID`）。
   - `--strict-brief-delivery`: Google Drive API 等の外部配信や必須環境変数検証に失敗した際、警告ログのみで終わらせず終了コード `1` でパイプラインを失敗させるフラグ（GitHub Actions の `daily_gemini_brief.yml` で使用。この場合もローカルの `output/` 生成とキャッシュ保全・Artifacts アップロードは完了した状態で終了する）。
-- **監視銘柄の優先順位**:
-  1. `workflow_dispatch` の入力値（指定時）
-  2. GitHub Repository Variables の `WATCH_SYMBOLS`（例: `7203.T,6758.T,8035.T` またはスペース区切り）
-  3. `config/screening_gemini.yaml` の `output.watch_symbols`
+- **監視銘柄の解決・マージルール（フェーズ8 拡張予定）**:
+  - 手動指定分は以下の優先順位で解決する:
+    1. `workflow_dispatch` の入力値（指定時）
+    2. GitHub Repository Variables の `WATCH_SYMBOLS`（例: `7203.T,6758.T,8035.T` またはスペース区切り）
+    3. `config/screening_gemini.yaml` の `output.watch_symbols`
+  - さらに `GOOGLE_DRIVE_WATCH_SHEET_ID` が設定され `skip_watch_sheet` が無効な場合は、管理台帳スプレッドシート（先頭タブ `現行・監視中`）からステータスが **`発注予定` / `監視中`** の証券コードを Drive API CSV エクスポートで自動抽出し、上記の手動指定分と**順序保持・重複排除で合算**する（詳細: [watch_sheet_sync.md](watch_sheet_sync.md)）。
 
 ---
 
@@ -73,6 +76,7 @@ flowchart LR
 | `GOOGLE_DRIVE_CLIENT_SECRET` | Google Cloud OAuth 2.0 クライアントシークレット |
 | `GOOGLE_DRIVE_REFRESH_TOKEN` | Drive スコープ認可済みのリフレッシュトークン |
 | `GOOGLE_DRIVE_FOLDER_ID` | アップロード先 Google ドライブフォルダの ID（URL 末尾の文字列） |
+| `GOOGLE_DRIVE_WATCH_SHEET_ID` | （任意・フェーズ8）管理台帳スプレッドシートの ID（URL `/d/<SPREADSHEET_ID>/edit` の ID 部分） |
 
 ### 3.2 GitHub Variables（`Settings > Secrets and variables > Actions > Variables`）
 | Variable 名 | 内容 | 例 |
