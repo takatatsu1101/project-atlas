@@ -1,12 +1,12 @@
 ---
 title: スコア計算仕様書
 document_id: SPEC-SCORE-001
-version: 0.3.0
+version: 0.4.0
 status: Reviewed
 project: Project Atlas
 author: Takatori Tatsuo
 created: 2026-07-26
-updated: 2026-11-20
+updated: 2026-12-20
 related:
   - requirements/requirements.md
   - design/score_engine.md
@@ -38,6 +38,14 @@ Score Engineは以下を担当する。
 
 - **第1関門（環境認識）の評価**: 中長期の上昇トレンド要件（`M001: MAAlignmentScore`, `T001: TrendStrengthScore`）およびファンダメンタルズ基礎点の評価。
 - **弱気・リスク要因の減点・除外判定**: 下落転換パターン（`R002: DoubleTop`）、過度な当日ボラティリティスパイク（`tr_today / avg_atr >= 2.0` または `R001 <= 10.0`）、SMA75 からの過熱上方乖離（`+25%` 超）、および大幅ギャップアップ過熱（`+7%` 超）のペナルティ反映。
+- **事前品質ガード（`PreScreener` 連携）**: 運用プリセット（`config/screening_gemini.yaml`）では終値 `500〜5,000円` の価格帯足切り、**500〜999円帯の品質ガード**（20日平均売買代金 `50億円` 以上 かつ `ATR14(%) 2.0〜4.0%`）、および **1,000〜5,000円帯の ATR フィルタ**（`1.2〜4.5%`、うち `3.5%超〜4.5%以下` は Score Engine 側で `-4.0点` 軽微減点）を適用する。
+- **新5基準ガード・ブレイクアウト整合性ガード（`StrategyScoreConfig`、YAML 設定で調整可）**:
+  - **売り圧力ガード**: 直近5営業日以内に「前日比 `-3.0%` 以下 かつ 出来高倍率 `1.2x` 以上」のバーがある場合はハード除外（`selling_pressure_mode: "exclude" | "penalty"` で切替可）。当日陰線かつ出来高倍率 `1.2x` 以上は `-8.0点` 減点（同一バーが売り圧力ヒット済みの場合は二重減点を回避）。
+  - **高値圏失速ガード**: 60日安値比または SMA200比が `+20.0%` 以上 かつ `SMA25` の5日傾きが `0.0%` 以下の場合は `-15.0点` 大幅減点（`high_zone_stall_mode: "exclude" | "penalty"`）。
+  - **上値余地不足減点（`pullback` 戦略専用）**: 当日含む直近60日高値または確定戻り高値（3本フラクタル）のうち終値より上にある直近レジスタンスまでの上値余地が `+4.5%` 未満の場合、`pullback` スコアから `-12.0点` 減点する（`breakout` 戦略には非適用）。
+  - **業種モメンタム下位ガード**: 地合いが `neutral` / `bullish` の場合、対象業種（`is_sufficient=True`）が「業種モメンタム `< 30.0`」または「`SMA25` 上回り率 `< 25%`」ならハード除外（`weak_sector_mode: "exclude" | "penalty"`）。`bearish` の場合のみディフェンシブ許容のため軽微減点（`-3.0点`）にとどめる。
+  - **ブレイクアウト整合性ガード**: `2日続落` / `当日下落陰線` / `出来高倍率 < 0.80x` のいずれかに該当する場合、`breakout` 戦略の採用を抑止する（続落・薄商い局面での誤採用防止）。
+  - モード指定フィールド（`selling_pressure_mode`, `high_zone_stall_mode`, `weak_sector_mode`）は `Literal["exclude", "penalty"]` で厳格バリデーションし、YAML でのタイポを検知する。
 - **戦略別スコアの算出**:
   - **押し目買い戦略スコア (`PullbackStrategyScore`)**: 上昇トレンド × 押し目位置・反発確認 (`P001`) × 押し目帯 RSI ベル型評価 (`40〜60`)・`RSI5` 短期反転トリガー (`O001`) × 売り枯れ→反発出来高増 (`V001`) × VCP収縮・低リスク安定度 (`R001`) × 底打ち・反発パターン (`R001: DoubleBottom`, `Hammer`) × 財務補助点。
   - **ブレイクアウト戦略スコア (`BreakoutStrategyScore`)**: 上昇トレンド × 高値接近・突破・CLV (`P002`) × 出来高急増・蓄積 (`V001`) × ブレイク帯 RSI ベル型評価 (`55〜75`) (`O001`) × 財務補助点（大幅ギャップアップ・RSI80超過熱時は減点）。
@@ -81,10 +89,13 @@ Score Engineは以下を担当する。
   - `key_levels`: 現在終値 (`close`)、`sma5`, `sma25`, `sma75`、直近最高値 (`highest_high`)、直近最安値 (`lowest_low`)
   - `risk_metrics`: ボラティリティ比率、出来高倍率
   - `market_regime` / `market_breadth_ratio` / `breakout_threshold_delta` / `market_context`: `MarketContext` 適用時の地合いレジーム・補正内訳詳細
+  - `hard_exclusion_reasons`: ハード除外判定に該当した理由タグ一覧（例: `売り圧力(...)`, `下位業種(...)`, `高値圏失速`）
+  - `breakout_blocked_reasons`: ブレイクアウト整合性ガードで抑止された理由一覧（例: `2日続落`, `当日下落陰線`, `出来高不足(...)`）
+  - `guard_metrics`: 売り圧力・当日陰線出来高・高値圏失速・60日安値比・SMA200比・SMA25 5日傾き・`pullback` 上値余地・連続下落日数・出来高倍率の各計算値
   - `reasons`: スコアに貢献した主な根拠リスト（例：`["中長期上昇トレンド(MA整列)", "25日線付近への理想的な押し目(+1.2%)", "ROE 15.2%と高収益"]`）
 - **後段AI向け高密度ブリーフ出力 (`output.formats` に `"gemini"` 指定または `--gemini-brief`)**:
   - `gemini_brief_YYYY-MM-DD.md` および上書き固定名 `gemini_brief_latest.md` を出力（既存の `screening_report_*` と共存）。
-  - 市場環境（`MarketContext`・`1306.T`・33業種モメンタム上位/下位）、既存監視銘柄（`--watch-symbols`）、上位抽出候補の多層レジサポ（SMA5/25/75/200傾き、20/60/250日高安、直近スイング高安、60日POC）、直近15営業日 OHLCV 表を同梱する。
+  - 市場環境（`MarketContext`・`1306.T`・33業種モメンタム上位/下位・銘柄数不足の算出対象外業種一覧）、既存監視銘柄（`--watch-symbols` / `--watch-file` / 管理台帳スプレッドシート自動同期の和集合、1次スクリーニング通過有無と除外理由タグ併記）、上位抽出候補の多層レジサポ（SMA5/25/75/200傾き、20/60/250日高安、直近スイング高安、60日POC、ボリンジャーバンド20日）、直近15営業日 OHLCV 表、および **4区分推奨ポジション（100株一括 / 200株2分割 / 400株2分割 / 600株2分割・必要資金）** を同梱する。
 
 ---
 
@@ -110,7 +121,8 @@ Score Engineは以下を担当する。
 
 ### 6.3 第3関門・MarketContext による相対軸補正と地合いレジーム制御
 - **対 TOPIX 相対力（RS）**: 20日/60日/120日超過リターンの合成順位（`0〜100` パーセンタイル、欠損期間は利用可能期間で正規化）。押し目買い戦略では高β急騰株の短期反落を抑えるため正の RS 補正のみ `pullback_rs_positive_factor`（既定 `0.3`）で抑制し、負の RS 減点は全額維持する。
-- **33業種モメンタム＆業種内相対バリュエーション**: `sector_33` 内の銘柄数が `min_sector_size`（既定 `5`）以上の場合のみ、業種平均20日リターン・`SMA25` 上回り率から業種モメンタムを評価し、同一業種内の対数 `PER`・対数 `PBR`・`ROE` の Z スコア平均（`[-2.5, +2.5]` クリップ）を加算する。`F003_ValuationScore` の絶対評価は変更せず補助補正として加算する。
+- **33業種モメンタム＆業種内相対バリュエーション**: 株価帯・低位品質・ATR フィルタ適用**前**の基本流動性通過ユニバース（`PreScreener.check_base_liquidity`）を母集団として `MarketContext` を構築する2層分離構成とする（大型主役株の除外による歪みと銘柄数不足による `N/A` を防止）。`sector_33` 内の銘柄数が `min_sector_size`（Python コード既定 `5`、`config/screening_gemini.yaml` 運用値 `2`）以上の場合に業種モメンタムおよび業種内相対バリュエーション（対数 `PER`・対数 `PBR`・`ROE` の Z スコア平均、`[-2.5, +2.5]` クリップ）を算出・加算する。`F003_ValuationScore` の絶対評価は変更せず補助補正として加算する。
+- **地合い別下位業種ガード**: `neutral` / `bullish` 地合いでは下位業種（`スコア < 30.0` または `SMA25上回り率 < 25%`）を原則除外（または大幅減点）し、`bearish` 地合いではディフェンシブ銘柄許容のため軽微減点にとどめる。
 - **地合いレジーム（Market Breadth）制御**: ユニバースの `close > SMA25` 比率が `breadth_bearish_threshold`（既定 `0.40`）未満かつベンチマーク `< SMA25`、または `breadth_severe_bearish_threshold`（既定 `0.35`）未満のとき `bearish` と判定し、`StrategyScoreCalculator`（ブレイクアウト減点＋要求スコア引き上げ）と `Screener`（ブレイクアウト抽出閾値引き上げ、二重加算なし）を一貫連動させる。
 
 ---
@@ -129,6 +141,9 @@ Score Engineは以下を担当する。
 
 - スクリーニング全通過銘柄に対する特徴量別分位評価（上位20% vs 下位20%の +5 / +20 / +60 営業日勝率・平均リターン・MFE・MAE・スプレッド、および `MC_RS_Rank` / `MC_SectorMomentum` / `MC_RelativeValuation`）を `--mode evaluate` / `--mode backtest` で検証できること。
 - `MarketContext` が基準日 `as_of_date` 厳密分離（未来バー改ざん不変）・少銘柄/少業種中立フォールバック・ベンチマーク欠損代替・`bearish` 地合い時のブレイクアウト戦略限定抑止・並列/逐次完全一致を満たすこと。
+- 新5基準ガード（ATR軽微減点、売り圧力 `exclude`/`penalty`・当日陰線二重減点回避、高値圏失速、`pullback` 専用上値余地不足、地合い別下位業種ガード）およびブレイクアウト整合性ガード（続落・当日下落陰線・出来高不足抑止・`watch` 理由文言整合）が意図どおり機能すること。
+- `_slice_score_inputs` の先頭取得幅（`max(120, selling_pressure_lookback_days + 25)`）により、逐次実行と並列/MarketContext 実行で直近確定戻り高値・売り圧力・スコアが完全一致し、未来バーを一切参照しないこと。
+- `PreScreener` の基本流動性判定と価格帯・低位品質・ATR フィルタが2層分離され、`NaN`/`inf` 混入や価格帯外への不要な `ATR範囲外` タグ混入が発生しないこと。
 
 - 上昇トレンド中の押し目銘柄において、`PullbackStrategyScore` が高く算出され、推奨戦略が `"pullback"` となること。
 - 高値接近・上抜けかつ出来高増加銘柄において、`BreakoutStrategyScore` が高く算出され、推奨戦略が `"breakout"` となること。

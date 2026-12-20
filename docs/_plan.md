@@ -273,7 +273,7 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
         - 基準日厳密分離された `MarketContext` 構築、RS ランク・業種モメンタム・Market Breadth・少銘柄フォールバックの単体テスト追加と全テストパス。
         - 上昇相場・調整相場を含む複数基準日での `--mode backtest` を実行し、地合い悪化局面でのブレイクアウト勝率・MAE の改善、および RS 上位群の勝率優位性を検証する。
 
-### 3.6. フェーズ6: 後段AI（Gemini / Skill）連携基盤・高密度ブリーフ出力 (計画中・1要件1PR構成)
+### 3.6. フェーズ6: 後段AI（Gemini / Skill）連携基盤・高密度ブリーフ出力 (完了・1要件1PR構成)
 
 `docs/GeminiPrompt.md` で運用している後段 AI（iPhone Gemini アプリ / Skill 定期実行）とシームレスに連携し、1次スクリーニング結果から判断材料（レジサポ・直近15日OHLCV・33業種ローテーション・既存監視銘柄の最新状態）を過不足なく引き渡せるようにする。また、当面は手元 Mac（Google ドライブ デスクトップ同期フォルダ出力）で運用を開始し、将来的な GitHub Actions 完全無人実行（Drive API 連携）へ段階的に移行できる構成とする。
 
@@ -299,7 +299,7 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
         - `max_close` フィルタ、スイング高安/POC/MA傾き算出、監視銘柄同梱、`gemini_brief_*.md` / `latest` 出力、コピー先フォールバックの単体・結合テストを追加し全テストがパスすること。
         - 実際に `--config config/screening_gemini.yaml` 等で実行し、`gemini_brief_*.md` が `docs/GeminiPrompt.md` の判断材料要件を満たすことを確認する。
 
-- [ ] **PR #2: GitHub Actions 定期実行＆Google Drive API 直接アップロード (`feat/github-actions-drive-sync`)**
+- [x] **PR #2: GitHub Actions 定期実行＆Google Drive API 直接アップロード (`feat/github-actions-drive-sync`)**
     - **目的**: 手元 Mac がスリープ／オフラインの状態でも、平日大引け後に GitHub Actions 上で自動スクリーニングを実行し、個人 Google アカウントのマイドライブへ最新ブリーフを自動アップロードできるようにする。
     - **対象スコープ**:
         - [x] **Google Drive API 直接アップロードアダプタ（`GoogleDriveBriefDelivery`）実装**:
@@ -331,7 +331,7 @@ Project Atlas は、スイングトレード（数週間〜3ヶ月保有）向�
     - **完了条件（テストおよび動作確認）**:
         - [x] `GoogleDriveBriefDelivery` の単体テスト（トークン更新、同名検索ヒット時の `update`、未ヒット時の `create`、API エラー・リトライ時の挙動）および既存全テストがパスすること。
         - [x] GitHub Actions ワークフロー YAML の構文・ステップが整合していること。
-        - [ ] （Secrets 登録後にユーザー環境にて実施）`workflow_dispatch` で実データ実行〜Drive アップロードまで疎通確認できること。
+        - [x] （Secrets 登録後にユーザー環境にて実施）`workflow_dispatch` で実データ実行〜Drive アップロードまで疎通確認できること（2026-12-20 Run `#50586263474` で確認済み）。
 
 ### 3.7. フェーズ7: 推奨銘柄チャートビューアー＆ボリンジャーバンド対応 (完了・1要件1PR構成)
 
@@ -374,11 +374,11 @@ GitHub Actions による日次の `gemini_brief_*.md` 生成・Google ドライ�
         - macOS Finder から `StartAtlasViewer.command` で起動でき、実ブリーフ読込・チャート表示（SMA/BB/Atlas価格ライン/RSI/MACD/週足切替）・過去日付答え合わせが正常動作すること。
         - ルートの既存全テストスイートが影響なく全件パスすること。
 
-### 3.8. フェーズ8: 管理台帳スプレッドシート連携による監視銘柄自動同期 (計画中・1要件1PR構成)
+### 3.8. フェーズ8: 管理台帳スプレッドシート連携による監視銘柄自動同期 (完了・1要件1PR構成)
 
 Gemini アプリが 2 次選別結果を記録している Google スプレッドシート（`日本株スイング管理台帳` 先頭タブ `現行・監視中`）から、ステータスが `発注予定` / `監視中` の証券コードを Google Drive API v3 の CSV エクスポート経由で自動取得し、既存の `--watch-symbols` 経路へ合流させることで、1 次スクリーニング上位から漏れた監視銘柄の最新株価・指標不足を解消する（詳細仕様: `docs/specifications/watch_sheet_sync.md`）。
 
-- [ ] **PR #1: 管理台帳スプレッドシート（`発注予定`・`監視中`）からの監視銘柄自動同期（パターン A） (`feat/watch-sheet-sync`)**
+- [x] **PR #1: 管理台帳スプレッドシート（`発注予定`・`監視中`）からの監視銘柄自動同期（パターン A） (`feat/watch-sheet-sync`)**
     - **目的**: 追加ライブラリ・Google Sheets API 有効化・OAuth トークン再取得なしで、既存の `requests` + Drive API v3 基盤を活かして監視銘柄コードを自動取得し、ブリーフの `## 2. 既存監視銘柄` へ漏れなく最新データを出力する。
     - **対象スコープ**:
         - [x] `src/presentation/gemini_brief.py`（`GoogleDriveBriefDelivery`）に `export_file_text(file_id, mime_type="text/csv")` および `folder_id` 任意化の初期化経路（`from_env(..., require_folder_id=False)`）を追加。
@@ -402,7 +402,24 @@ Gemini アプリが 2 次選別結果を記録している Google スプレッ�
     - **完了条件（テストおよび動作確認）**:
         - [x] 新規・更新単体/結合テストおよびルート既存全テストスイートが全件パスすること。
         - [x] `daily_gemini_brief.yml` の YAML 構文・条件分岐が整合していること。
-        - [ ] （Secrets 登録後にユーザー環境にて実施）`GOOGLE_DRIVE_WATCH_SHEET_ID` 設定時の `workflow_dispatch` 実行で、`発注予定`・`監視中` 銘柄が `## 2. 既存監視銘柄` へ出力されること。
+        - [x] （Secrets 登録後にユーザー環境にて実施）`GOOGLE_DRIVE_WATCH_SHEET_ID` 設定時の `workflow_dispatch` 実行で、`発注予定`・`監視中` 銘柄が `## 2. 既存監視銘柄` へ出力されること（2026-12-20 Run `#50586263474` で 10 銘柄同期・全銘柄 `BB20`/15日OHLCV完備を確認済み）。
+
+### 3.9. フェーズ9: 1次スクリーニング・ブリーフ出力の4区分＆新5基準対応 (完了・1要件1PR構成)
+
+下流の銘柄厳選ルール（新5基準、最大保有金額50万円、株価500〜5,000円の4区分プラン、500〜999円帯品質ガード）と 1次スクリーニング出力のズレを解消し、主役セクター抽出・業種モメンタム `N/A` 解消・監視銘柄の除外理由タグ可視化・4区分ポジション併記を実現する。
+
+- [x] **PR #1: 下限500円・4区分プラン・新5基準ガード・業種モメンタム母集団見直し (`feat/screening-tier4-and-guards`, PR #44)**
+    - **目的**: 下流ルールで即除外される低品質銘柄を 1次段階から抑制し、業種モメンタム `N/A` 解消・ブレイクアウト整合性修正・既存監視銘柄の判定理由可視化・4区分推奨株数併記を実装する。
+    - **対象スコープ**:
+        - [x] `src/screener/pre_screener.py`: 基本流動性（`check_base_liquidity`）と価格帯・低位品質・ATR フィルタ（`evaluate_liquidity_and_quality_reasons`）を 2層分離し、`evaluate_universe_reasons`・`NaN`/`inf` 防御・価格帯外への不要な `ATR範囲外` タグ抑止を実装。
+        - [x] `src/score_engine/scores/strategy.py` & `src/screener/screener.py`: ATR 高め軽微減点、売り圧力ガード（`exclude`/`penalty`・二重減点回避）、当日陰線出来高減点、高値圏失速ガード、`pullback` 専用上値余地不足減点、地合い別下位業種ガード、ブレイクアウト整合性ガード（続落・当日下落陰線・出来高不足抑止・`watch` 理由文言整合）、`Literal["exclude", "penalty"]` バリデーション、`Screener.evaluate_rejection_reasons()` / `apply_hard_exclusions` を実装。
+        - [x] `src/pipeline_worker.py` & `src/main.py`: 株価帯フィルタ前のプライム流動性ユニバース（225銘柄）で `MarketContext` を構築し、`_slice_score_inputs` 先頭幅を `max(120, selling_pressure_lookback_days + 25)` に統一。`--watch-file`（JSON/テキスト/CSV）、実行経路と整合した監視銘柄の 1次判定・除外理由タグ収集を実装。
+        - [x] `src/presentation/gemini_brief.py`: `compute_position_sizing_4tier()` による 4区分推奨ポジション・必要資金、銘柄数不足業種の明示、監視銘柄の `1次判定` 列・詳細行を `viewer/backend/brief_parser.py` 完全後方互換で追加。
+        - [x] `config/screening_gemini.yaml`: 下限500円・低位品質ガード・ATR14・新5基準ガード・`min_sector_size: 2`・`sector_momentum_adjustment_max: 5.5`・`total_adjustment_cap: 12.0`・`double_top_penalty_factor: 0.35`・`watch_sheet_statuses: ["保有中", "発注予定", "監視中"]` を反映。
+    - **完了条件（テストおよび動作確認）**:
+        - [x] 単体・統合テスト拡充、ルート全テスト（417件+37サブテスト）・ビューアー全テスト（13件）・YAML 構文検証が全件パスすること。
+        - [x] 2026-12-18 基準実データ検証で通過 19件→13件（電気機器 `6869.T` 抽出、NTT/SHIFT/TISI/下位業種/低位品質2件/ANA breakout 誤採用を適切処理、有効業種 13→23）を確認すること。
+        - [x] `atlas-reviewer` による差分レビュー承認（Approve）を取得し、新規 PR #44 を作成すること。
 
 ## 4. 今後のマイルストーン
 - [x] 2026/08/31: フェーズ2の「特徴量・パターン追加およびパイプライン結合」完了
@@ -414,12 +431,14 @@ Gemini アプリが 2 次選別結果を記録している Google スプレッ�
 - [x] フェーズ5 PR #3（Step 3）: Phase A 財務データ拡張・`F004`/`F005` 刷新＆`F006` 新設
 - [x] フェーズ5 PR #4（Step 4）: Phase B 相対力（RS）・業種モメンタム・地合いレジーム導入
 - [x] フェーズ6 PR #1: 後段AI（Gemini / Skill）連携向け高密度ブリーフ出力・監視銘柄追跡・Googleドライブ同期フォルダ連携
-- [ ] フェーズ6 PR #2（将来拡張）: GitHub Actions 自動定期実行＆Google Drive API 直接アップロード
+- [x] フェーズ6 PR #2: GitHub Actions 自動定期実行＆Google Drive API 直接アップロード
 - [x] フェーズ7 PR #1: gemini_brief_*.md へのボリンジャーバンド(20日・±1σ/±2σ/±3σ) 追記
 - [x] フェーズ7 PR #2: 独立ローカル Web チャートビューアー（viewer/）構築（FastAPI + TradingView Lightweight Charts）
-- [ ] フェーズ8 PR #1: 管理台帳スプレッドシート（発注予定・監視中）からの監視銘柄自動同期
+- [x] フェーズ8 PR #1: 管理台帳スプレッドシート（発注予定・監視中）からの監視銘柄自動同期
+- [x] フェーズ9 PR #1: 下限500円・4区分プラン・新5基準ガード・業種モメンタム母集団見直し（PR #44）
 
 ## 5. 実行ログ (最新の作業のみ記載)
+- 2026/12/20: フェーズ9 PR #1（`feat/screening-tier4-and-guards`, PR #44）を実施。`PreScreener` の2層分離（`check_base_liquidity` / `evaluate_liquidity_and_quality_reasons` / `evaluate_universe_reasons`）、`StrategyScoreCalculator` の新5基準ガード・ブレイクアウト整合性ガード・`Literal` モード検証・二重減点防止、`MarketContext` の株価帯前ユニバース（225銘柄）構築・`min_sector_size: 2`、`--watch-file` / `保有中` ステータス追加、監視銘柄の 1次判定・除外理由タグ併記、およびブリーフ 4区分ポジションサイジングを実装。2026-12-18 基準実データ検証で抽出 19件→13件（電気機器 `6869.T シスメックス` 抽出、NTT/SHIFT/TISI/第一三共/塩野義/JR東日本/日本製鉄/野村不動産HD を適切除外、9202 ANA の `breakout` 抑止、有効業種 13→23）、ルート全テスト（417件+37サブテスト）・ビューアー全テスト（13件）・`brief_parser` 互換・`atlas-reviewer` Approve を確認し、関連仕様書・要件定義書・開発ガイド・開発計画を同期した。
 - 2026/12/20: フェーズ8 PR #1（`feat/watch-sheet-sync`）を実施。`GoogleDriveBriefDelivery`（`src/presentation/gemini_brief.py`）に `require_folder_id`（デフォルト `True` 維持）と `export_file_text(file_id, mime_type="text/csv")`（`file_id`・`access_token` 非露出、UTF-8 BOM 対応）を追加し、`src/data_collector/watch_sheet.py`（CSV 純粋パーサー：`newline=""`・単独 CR/CRLF・BOM・柔軟ヘッダー・全角/英字混在コード正規化・`発注予定`/`監視中` 抽出・順序保持重複排除）を新設。さらに `OutputConfig`、`config/screening_gemini.yaml`、`src/main.py`（`--watch-sheet-id` / `--watch-sheet-statuses` / `--strict-watch-sheet`、全角カンマ対応 NFKC 先行分割、手動指定分との重複排除マージ、親プロセス 1 回取得・デフォルト失敗時フォールバック）、および `.github/workflows/daily_gemini_brief.yml`（`GOOGLE_DRIVE_WATCH_SHEET_ID`、`skip_watch_sheet`）へ統合した。ルート全テスト（406件+19サブテスト）・ビューアーテスト（13件）・YAML 構文確認および `atlas-reviewer` によるレビュー承認を確認した（`GOOGLE_DRIVE_WATCH_SHEET_ID` 登録後の実環境 `workflow_dispatch` 疎通のみユーザー環境で実施）。
 - 2026/12/20: フェーズ8（管理台帳スプレッドシート連携による監視銘柄自動同期・パターン A）の仕様・開発計画を策定し、`docs/specifications/watch_sheet_sync.md`（新規）、`docs/specifications/github_actions_drive_sync.md`、`docs/README.md`、`docs/_plan.md` を更新（Drive API v3 CSV エクスポートによる `発注予定`・`監視中` 銘柄コード自動抽出、既存 `--watch-symbols` 合流、追加 SDK 不要・フォールバック・並列ワーカー制約・テスト方針を定義）。
 - 2026/11/29: フェーズ7 PR #2（`feat/local-chart-viewer`）を実施。既存パイプライン（`src/`, `config/`, `data/`, `.github/`, ルート `requirements.txt`/`.gitignore`）に一切変更を加えず、`viewer/` 配下へ完全に隔離した独立ローカル Web チャートビューアーを構築。`viewer/backend/`（`brief_locator.py`: Google Drive 同期フォルダ自動検出・アカウント名秘匿マスク・重複統合、`brief_parser.py`: BB 記載あり/なし双方対応パーサー、`price_service.py`: `yfinance` 長期株価オンデマンド取得＆`viewer/.cache/price/` Parquet キャッシュ、`technicals.py`: `IndicatorCalculator` 片方向・キャッシュ無効呼び出しによる統一算出＆週足変換＆先読み遮断 `as_of_bb20`＆基準日以降リターン/MFE/MAE 集計、`main.py`: FastAPI ルータ）、`viewer/frontend/`（TradingView Lightweight Charts v4.2.3 同梱・ダーク/ライト切替・2カラム・SMA5/25/75/200・BB20 ±1σ〜±3σ・Atlas 価格ライン・基準日縦線・RSI14/MACD 同期サブペイン・答え合わせバー・詳細パネル）、および macOS 起動スクリプト `viewer/StartAtlasViewer.command` を実装。`viewer/tests`（13件）およびルート全テスト（396件+19サブテスト）の全パス、Google ドライブ実ブリーフ・Yahoo Finance 実データによる API/HTML 疎通確認、ならびに `atlas-reviewer` によるレビュー承認を確認した。

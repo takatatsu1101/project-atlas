@@ -49,8 +49,8 @@ flowchart LR
 必須列（証券コード列・ステータス列）が見つからない場合はフォーマット不整合としてエラーまたは警告扱いとする（4.3 参照）。
 
 ### 2.3 対象ステータスと抽出ルール
-- **デフォルト対象ステータス**: **`["発注予定", "監視中"]`**
-  - `保有中` 等の上記以外のステータス行はデフォルトで抽出対象外とする（保有銘柄の管理を別途拡張する際は設定・CLI で対象ステータスを変更可能）。
+- **コード既定値（後方互換）**: `watch_sheet.py`（`DEFAULT_WATCH_SHEET_STATUSES`）および `OutputConfig.watch_sheet_statuses` のデフォルト値は **`["発注予定", "監視中"]`** を維持する。
+- **実運用プリセット（`config/screening_gemini.yaml`）**: 保有銘柄の継続監視・A〜D判定も含めるため、**`["保有中", "発注予定", "監視中"]`** を設定している。
   - ステータス比較時は前後空白および全角/半角差を正規化して完全一致判定する。
 - **コード正規化ルール**:
   1. セル値に対して `unicodedata.normalize("NFKC", value)` を適用して全角英数字・記号を半角化し、前後空白を除去して大文字化する。
@@ -111,8 +111,9 @@ CLI 引数とセットアップ段階の統合を行う。
 
 ### 4.1 監視銘柄のマージ規則
 1. 手動指定分を既存の優先順位（CLI `--watch-symbols` ＞ 環境変数 / YAML `output.watch_symbols`）で解決する。
-2. スプレッドシート ID が有効な場合のみ、`fetch_watch_symbols_from_drive_sheet()` を 1 回呼び出して抽出結果を取得する。
-3. **手動指定分 ＋ スプレッドシート抽出分**を、出現順を保持したまま重複排除して統合する（既存の `_merge_unique_symbols` 相当）。
+2. ファイル指定分（CLI `--watch-file` ＞ YAML `output.watch_file`：JSON配列・辞書・テキスト/CSV）が指定されている場合は読み込んで正規化する。
+3. スプレッドシート ID が有効な場合のみ、`fetch_watch_symbols_from_drive_sheet()` を 1 回呼び出して抽出結果を取得する。
+4. **手動指定分 ＋ ファイル指定分 ＋ スプレッドシート抽出分**を、出現順を保持したまま重複排除して和集合マージする（`_merge_unique_symbols`）。
 
 ### 4.2 未指定時の挙動
 - `watch_sheet_id` が未設定・空文字の場合は Google Drive API 通信を一切行わず、既存の挙動を 100% 維持する。
@@ -170,6 +171,6 @@ CLI 引数とセットアップ段階の統合を行う。
    - `watch_sheet_id` 未設定時の無通信、通信失敗/パース失敗時のフォールバック続行（デフォルト）および `--strict-watch-sheet` 指定時の失敗終了。
 
 ### 6.2 完了条件
-- 上記単体・結合テストおよび既存のルート全テストスイートが全件パスすること。
-- GitHub Actions ワークフロー（`daily_gemini_brief.yml`）の YAML 構文・条件分岐が整合していること。
-- GitHub Secrets へ `GOOGLE_DRIVE_WATCH_SHEET_ID` を登録した後の `workflow_dispatch` 実行で、`## 2. 既存監視銘柄` に `発注予定`・`監視中` 銘柄の最新データが出力されることを確認できること（Secrets 登録後の実環境検証はユーザー環境で実施）。
+- [x] 上記単体・結合テストおよび既存のルート全テストスイートが全件パスすること。
+- [x] GitHub Actions ワークフロー（`daily_gemini_brief.yml`）の YAML 構文・条件分岐が整合していること。
+- [x] GitHub Secrets へ `GOOGLE_DRIVE_WATCH_SHEET_ID` を登録した後の `workflow_dispatch` 実行（Run `#50586263474`）で、`## 2. 既存監視銘柄` に `発注予定`・`監視中` 銘柄の最新データが出力されることを確認済み（2026-12-20 完了）。その後 `config/screening_gemini.yaml` では `保有中` も対象ステータスへ追加済み。

@@ -13,7 +13,7 @@
 ```mermaid
 flowchart LR
     GHA["GitHub Actions (平日 JST 19:00 / 手動)"] --> Cache["actions/cache (data/price, financial, master)"]
-    Sheet["管理台帳スプレッドシート (任意 / 先頭タブ: 現行・監視中)"] -->|"Drive API v3 CSV export (発注予定・監視中)"| Main["src.main (--config config/screening_gemini.yaml)"]
+    Sheet["管理台帳スプレッドシート (任意 / 先頭タブ: 現行・監視中)"] -->|"Drive API v3 CSV export (保有中・発注予定・監視中)"| Main["src.main (--config config/screening_gemini.yaml)"]
     Cache --> Main
     Vars["GitHub Variables (WATCH_SYMBOLS)"] --> Main
     Main --> Brief["output/gemini_brief_*.md / latest"]
@@ -55,15 +55,18 @@ flowchart LR
     - `update_master`: JPX 東証上場銘柄マスタの強制更新フラグ（`boolean`）
     - `refresh_financial_from_drive`: Google ドライブ上の `financial_data.zip` から財務データを強制再取得するフラグ（`boolean`、決算期の ZIP 更新後に使用）
     - `skip_drive_upload`: Google Drive API ブリーフアップロードをスキップするドライラン用フラグ（`boolean`）
+    - `skip_watch_sheet`: 管理台帳スプレッドシートからの監視銘柄自動取得をスキップするフラグ（`boolean`）
 - **CLI オプション連携（`src/main.py`）**:
   - `--brief-drive-folder-id`: Drive API 配信先フォルダ ID（優先順位: CLI 引数 ＞ `config` YAML `output.gemini_brief_drive_folder_id` ＞ 環境変数 `GOOGLE_DRIVE_FOLDER_ID`）。
   - `--strict-brief-delivery`: Google Drive API 等の外部配信や必須環境変数検証に失敗した際、警告ログのみで終わらせず終了コード `1` でパイプラインを失敗させるフラグ（GitHub Actions の `daily_gemini_brief.yml` で使用。この場合もローカルの `output/` 生成とキャッシュ保全・Artifacts アップロードは完了した状態で終了する）。
-- **監視銘柄の解決・マージルール（フェーズ8 拡張予定）**:
+  - `--watch-file`: 監視銘柄リストファイル（JSON 配列 / `{"symbols": [...]}` / テキスト・CSV）を指定するオプション（ローカル運用・手動検証向け、YAML `output.watch_file` でも指定可能）。
+- **監視銘柄の解決・マージルール（フェーズ8〜9 反映済み）**:
   - 手動指定分は以下の優先順位で解決する:
     1. `workflow_dispatch` の入力値（指定時）
     2. GitHub Repository Variables の `WATCH_SYMBOLS`（例: `7203.T,6758.T,8035.T` またはスペース区切り）
     3. `config/screening_gemini.yaml` の `output.watch_symbols`
-  - さらに `GOOGLE_DRIVE_WATCH_SHEET_ID` が設定され `skip_watch_sheet` が無効な場合は、管理台帳スプレッドシート（先頭タブ `現行・監視中`）からステータスが **`発注予定` / `監視中`** の証券コードを Drive API CSV エクスポートで自動抽出し、上記の手動指定分と**順序保持・重複排除で合算**する（詳細: [watch_sheet_sync.md](watch_sheet_sync.md)）。
+  - ファイル指定分（`--watch-file` / YAML `output.watch_file`）がある場合はそれも読み込む。
+  - さらに `GOOGLE_DRIVE_WATCH_SHEET_ID` が設定され `skip_watch_sheet` が無効な場合は、管理台帳スプレッドシート（先頭タブ `現行・監視中`）から `config/screening_gemini.yaml` の `output.watch_sheet_statuses`（現在 **`保有中`・`発注予定`・`監視中`**、コード既定は `発注予定`・`監視中`）に一致する証券コードを Drive API CSV エクスポートで自動抽出し、手動指定分・ファイル指定分と**順序保持・重複排除で和集合マージ**する（詳細: [watch_sheet_sync.md](watch_sheet_sync.md)）。
 
 ---
 
